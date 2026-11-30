@@ -101,3 +101,15 @@ base and is not itemized as exceptions; httpx is the mandated HTTP client.
 `pandas` in equityscout/data is the largest remaining footprint item — stdlib
 `csv`/`json` could cover current transforms if the footprint review demands it,
 but no rip-out is planned.
+
+## Exception register — 2026-11-30 (TDD pilot, clinic-booking-py)
+- `schemathesis==4.34.4` (dev-group only): OpenAPI contract fuzzing in the
+  pre-release pass `scripts/release-check.sh`. Justification: finds real
+  HTTP-contract defects that unit tests cannot see. Not a runtime dependency.
+- `mutmut==3.9.0` (dev-group only): sampled mutation testing in the same
+  pre-release pass, hard-capped targets and wall clock. Justification: proves
+  the suite actually kills defects. Not a runtime dependency.
+- Device tooling, never a project dependency: SysV shim
+  `/workspace/.tools/sysvshm/shim.so` (Postgres) and POSIX-semaphore shim
+  `/workspace/.tools/posixsem/sem_shim.so` (Python multiprocessing / mutmut).
+  Both loaded via `LD_PRELOAD`; see `/topics/local-postgres-recipe.md`.

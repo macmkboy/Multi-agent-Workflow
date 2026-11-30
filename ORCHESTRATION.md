@@ -61,6 +61,13 @@ decisions; workers execute bounded tasks and report results.
    test-suite deliverable, and where report and disk disagree the disk wins and the
    report is void (see knowledge/subagent-dispatch-protocol.md §§4, 7). Blocked/failed
    units are re-dispatched once with the failure appended; second failure = escalate.
+5b. **Done-gate (hard, 2026-11-30)** — for any code unit, run the repo's
+   `bash scripts/check.sh` yourself before treating it as collected. The gate's exit-0
+   line IS the unit's done criterion (AGENTS.md "Definition of done"); a green report
+   against a red gate is a failed unit. Also read the diff to confirm the gate script and
+   existing assertions were not relaxed to get there. Commit only on a green gate; push
+   only after the critic PASS.
+
 6. **Critique** — dispatch a `critic` blind: give it the spec paths + output paths,
    never builder identities or the run history. In tournament units the critic
    ranks the variants side by side and names a winner.
@@ -134,7 +141,12 @@ These rules make every run survivable:
   FIVE, SEVEN — wherever they appear).
 - **Wave quality gating (v4, 2026-09-14)**: a unit is session-verified only
   when (a) ## Result filled, (b) output files on disk, (c) QA clean for
-  touched paths, (d) targeted tests green. QA-clean means: no NEW lint
+  touched paths, (d) applicable TypeScript compiler checks green (gate 15),
+  (e) targeted tests green. Typechecks must cover entire affected tsconfig
+  projects/references, including applicable test/tooling configs: zero compiler
+  errors, verified source coverage, and a recorded command plus exit status.
+  Missing, skipped or no-op typechecks block closure; documented N/A is valid
+  for non-TypeScript or documentation-only work. QA-clean means: no NEW lint
   findings on touched paths and zero ERRORS on touched paths (pre-existing
   errors on a touched file are fixed by the touching unit; pre-existing
   warnings are fixed or one-line-justified in the repo's quality ledger —

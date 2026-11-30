@@ -6,7 +6,7 @@ Later runs reference files here instead of re-researching.
 | File | Topic | Written |
 |---|---|---|
 | design-tokens.md | Design tokens, DESIGN.md format, design-to-code model (obimadu blog distill + tool facts); pipeline = ai-design-workflow skill | 2026-09-11 |
-| code-quality.md | Quality gates v4 (builder floor, critic tags, planner QUALITY section, QA commands, thresholds) — user-adopted 2026-09-14; rationale: ../proposals/20260914-code-quality-plan.md. Now 14 gates: 8 zero-day audit, 9 SEC, 10 git-provenance, 11-14 cache/idempotency/unicode/versioning (adopted 2026-10-26) | 2026-09-14 |
+| code-quality.md | Quality gates v4 (builder floor, critic tags, planner QUALITY section, QA commands, thresholds) — user-adopted 2026-09-14; rationale: ../proposals/20260914-code-quality-plan.md. Now 15 gates: 8 zero-day audit, 9 SEC, 10 git-provenance, 11-14 cache/idempotency/unicode/versioning (adopted 2026-10-26); 15 required TypeScript compiler checks (adopted 2026-11-20) | 2026-11-20 |
 | design-resources.md | Design tooling/resource links (companion to design-tokens) | 2026-09 |
 | security-resources.md | Security research/tooling links; checklists in security-checklists/ | 2026-09 |
 | security-checklists/ | Per-area critic checklists (api, auth, business-logic, code-review, mobile-apk-release, frontend-security) — see code-quality.md | 2026-09 |

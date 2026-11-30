@@ -5,7 +5,7 @@ apps when active, any new repo). Source of authority for builder/critic/planner
 prompts (roster v4) and wave gating (ORCHESTRATION §B2). Full proposal +
 adoption rationale: /workspace/multiagent/proposals/20260914-code-quality-plan.md.
 
-## The 8 gates (builder floor; critic tags issues by gate number)
+## The 15 gates (builder floor; critic tags issues by gate number)
 
 1. **SINGLE RESPONSIBILITY** — every function does exactly one thing. 'and' test:
    can't describe it without "and" → split (calculateAndSaveInvoice →
@@ -51,20 +51,27 @@ adoption rationale: /workspace/multiagent/proposals/20260914-code-quality-plan.m
 
 - **VERIFY-BEFORE-WRITE (builder)**: run the repo's QA command on every touched
   area BEFORE the final artifact+## Result write. Lint clean (warnings fixed
-  or justified), tests green. A green run you did not personally trigger =
-  FAIL(unverified).
+  or justified), applicable TypeScript compiler checks green (gate 15), tests
+  green. A green run you did not personally trigger = FAIL(unverified).
 - **SELF-CERTIFICATION (builder)**: closing paragraph includes one gate line —
-  which gates pass clean, which are justified (with justification).
+  which of gates 1-15 pass clean, which are justified, and which are N/A
+  (with the justification). Never claim an unrun check passed.
 - **QUALITY GATES (critic)**: runs the QA command itself (not the builder's
-  word for it); flags gate violations as warn (blocker only if spec says so).
-- **QUALITY section (planner)**: every spec carries the 7 gates as done
-  criteria; N/A gates named explicitly. Behavior-changing specs name their
-  tests and extend EXISTING test files (TDD-lite / Spec-Driven Development).
+  word for it); flags style signals as warn (blocker only if spec says so).
+  TypeScript compiler errors or an unverified applicable typecheck are always
+  blockers under gate 15, even if the spec omits the gate.
+- **QUALITY section (planner)**: every spec carries gates 1-15 as done
+  criteria; N/A gates named explicitly. For TypeScript work, name the exact
+  typecheck command and covered tsconfig files/project references.
+  Behavior-changing specs name their tests and extend EXISTING test files
+  (TDD-lite / Spec-Driven Development).
 - **WAVE QUALITY GATING (orchestrator, ORCHESTRATION §B2)**: unit is
   session-verified only when ## Result filled + files on disk + QA clean for
-  touched paths + targeted tests green.
+  touched paths + applicable TypeScript compiler checks green + targeted
+  tests green. Typechecks cover whole affected projects, not just changed files.
 - **Debt ledger** (justified warnings): platform repo docs/quality-ledger.md —
-  one line per accepted warning. Visible debt ≠ invisible churn.
+  one line per accepted warning. Visible debt ≠ invisible churn. Gate-15
+  compiler failures cannot be waived as warning debt.
 
 ## Machine thresholds (all WARN level — signals, not laws)
 
@@ -81,10 +88,21 @@ adoption rationale: /workspace/multiagent/proposals/20260914-code-quality-plan.m
 
 ## QA commands (the exact thing to run)
 
-- Frontend: `npm run qa` (= eslint . && prettier --check src && tsc -b && vitest run)
-- Backend: `uv run ruff check . && uv run pytest -q` (uv policy: UV_CACHE_DIR=.uv-cache in backend dir)
-- Compose/other repos: no toolchain yet — gates 1-7 + self-certification apply
-  by prompt; Kotlin style per gate 7 when that repo is active.
+- TypeScript (frontend, backend, tests, tooling): `npm run typecheck` with a
+  repo-local, lockfile-pinned compiler and explicit project coverage (gate 15).
+  Single project: script `tsc --project tsconfig.json --noEmit --pretty false`.
+  Project-reference graph: script `tsc -b --force --pretty false`, naming the
+  solution config if it is not the default. Separate test/tooling configs not
+  reachable from that graph need their own checks. Run required framework
+  type generation before tsc. Other package managers use their script equivalent.
+- Frontend: `npm run qa` must include the explicit typecheck stage before tests,
+  e.g. `eslint . && prettier --check src && npm run typecheck && vitest run`.
+  Lint, transpilation, bundling and a successful application build are not
+  substitutes for an actual TypeScript compiler run with verified coverage.
+- Backend (Python): `uv run ruff check . && uv run pytest -q` (uv policy: UV_CACHE_DIR=.uv-cache in backend dir).
+  TypeScript backends also require the typecheck stage above.
+- Compose/other repos: gates 1-15 + self-certification apply by prompt, with
+  inapplicable gates explicitly marked N/A; Kotlin style per gate 7 when active.
 
 ## Quick reference: monolithic vs maintainable (from the adopted guide)
 
@@ -136,5 +154,44 @@ in AI-generated code, naming/consistency drift). Not adopted: hard line laws
 Machine-config directives (apply on next config touch):
 - ruff: add `DTZ` to select (timezone-naive datetime class). Verify S113 (request-without-timeout) and SIM115 (open-without-context-manager) stay active — they already cover the missing-timeout bug class.
 - eslint (typed): add @typescript-eslint/no-floating-promises + no-misused-promises (unhandled rejections = the classic production bug); add @typescript-eslint/no-explicit-any (warn) — bans the 'any' escape hatch (verified MISSING from every config in the workspace; platform repo uncloned, so wiring happens on next clone/config touch); verify react-hooks/rules-of-hooks + exhaustive-deps are ON (stale-closure/race family); add react/no-danger (warn) and eqeqeq (smart).
-- Critic hook (gates 1-14): ask "what if two requests run this line at the same time?" on any read-modify-write of shared state; flag swallowed exceptions on sight.
+- TypeScript (gate 15): declare `typescript` as a lockfile-pinned dev dependency; add an explicit `typecheck` script and make QA/CI invoke it as a required step. Document all checked tsconfig files, including app, server, tests and tooling; use project mode with `--noEmit` for a single config, or build mode with `--force` for references. Preserve intentional emit settings for referenced build dependencies; do not add `--noEmit` to a reference build blindly.
+- Critic hook (gates 1-15): ask "what if two requests run this line at the same time?" on any read-modify-write of shared state; flag swallowed exceptions on sight. Independently run applicable TypeScript checks and verify they cover real source files.
 - Planner TDD-lite extension: boundary-class checklist — every new behavior names tests for empty, None/null, single-element, huge, unicode, and the race case.
+
+## Gate 15 — TypeScript compiler checks (2026-11-20)
+
+MANDATORY, BLOCKER level; this is not one of the WARN-level style thresholds.
+Applies workspace-wide to every current and future TypeScript project, including
+frontends, backends, shared packages, tests and build/tooling code.
+
+- Run an explicit, repo-local `tsc` typecheck before final Result, critic PASS,
+  wave closure or push for work affecting TypeScript sources, compiler configs,
+  dependencies/lockfiles, generated types or QA/CI wiring. Check the whole
+  affected project and its references, not a hand-picked list of changed files.
+- Require zero compiler errors in every affected configuration. Record the
+  command, configs/references covered and exit status. A missing compiler,
+  skipped/unrun command or check whose source coverage is unverified means
+  FAIL(unverified), never PASS. Non-TypeScript or documentation-only changes
+  may mark the gate N/A with an explicit reason.
+- Use `tsc --project <config> --noEmit --pretty false` for a single project.
+  Use `tsc -b [<solution-config>] --force --pretty false` for references, then
+  check any independent test/tooling configs. `--force` avoids an incremental
+  no-op being misreported as a fresh check. Honour intentional emit requirements
+  of referenced dependencies and keep generated outputs out of source commits.
+- A solution root containing only `files: []` and `references` can make plain
+  `tsc --noEmit` succeed without checking its children. That green exit is NOT
+  evidence. Verify source coverage using project references plus the effective
+  configs/input lists (for example `--showConfig` / `--listFilesOnly` on leaves).
+  Do not pass source filenames to tsc and accidentally bypass tsconfig settings.
+- Bundlers/transpilers, ESLint and runtime tests do not replace this gate.
+  Existing QA/build scripts can satisfy it only when they explicitly run the
+  compiler over the required configs; CI must retain a required typecheck step
+  (standalone or in that QA script), not silently ignore its exit code.
+- Fix diagnostics rather than downgrading them to warning debt, disabling
+  strictness, expanding excludes, introducing `any`/blanket casts, or adding
+  `@ts-ignore`/`@ts-nocheck` to make the gate green. Preserve justified existing
+  exclusions and settings; audit any requested exception under gate 8 before
+  approval. Negative type tests may use explained `@ts-expect-error` assertions
+  when they are genuinely testing an expected diagnostic.
+- Machine wiring rolls forward on the next relevant config touch; this policy
+  does not authorise a retroactive rewrite of skipped/archived projects.
