@@ -157,3 +157,10 @@ deferred until the orchestrator decides the release-pass is in scope.
 - TDD phase recorded in each unit's checkpoint state (RED/GREEN/REFACTOR/
   DONE per constitution §4 mapping) — the critic verifies phase against the
   actual diff before approving.
+
+## Unit records (added as units closed, 2026-11-30)
+
+- **U2a — real-Postgres API suite.** 19 tests through httpx ASGI transport against the scratch cluster; `pg_isready` probe in the gate naming the backend tested. Critic PASS-with-notes → closed by U2a-FIX (`tests/dsn_env.py` single DSN rule, host-based production refusal, redacted credentials). CRITIC-U2.md, CRITIC-U2-R2.md.
+- **U4 — pre-release assurance pass.** `scripts/release-check.sh`: fast gate + Schemathesis contract fuzzing + capped mutation sample, 234 s. Found two genuine defects (500 on NUL in `provider`/`email`; zero documented error responses). Honest FAIL by design. Critic PASS-with-notes; correction recorded: routes declared no error responses at all, not "refs with empty components". CRITIC-U4.md.
+- **U5 — defect fixes.** RED-first (12 failures with correct reasons), then 33 green. Boundary control-char guard (`api/textguard.py` + read-site guards incl. `Idempotency-Key`), shared error components (`api/errors.py`) published via a FastAPI subclass, `POST /bookings` corrected to 201. Contract phase turned PASS; mutation 121 mutants / 113 killed. Critic PASS-with-notes (2 warn, 5 note) → U5-FIX. CRITIC-U5.md.
+- **Deferred by user decision:** U3 service layer + Option-B `{"error": {"code": ...}}` envelope (must not be smuggled into defect-fix units). **Open decision:** NFC normalisation absent — NFD vs NFC can desync the per-email limiter key from slot lookup (gate 13).
