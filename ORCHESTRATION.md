@@ -78,6 +78,56 @@ decisions; workers execute bounded tasks and report results.
    gate (CONTRACT Rule 3): rate the merged result 1–10 against the goal; a "no"
    means fix it first, don't report yet.
 
+### A9. Per-group adversarial checkpoint (v6, 2026-11-30)
+
+**When it applies:** only when Rule 0 triage says **large** AND the adopted merged plan (A2) splits the run into **≥2 task groups**. Every other run keeps §A / §B as written. Skip it silently for small; medium keeps its single cold critic pass (§B).
+
+**Loop:** after the fan-out (A3), the run iterates per task group: **collect (A5) → group critique (A6) → commit (orchestrator-only) → reinject if FAIL → next group.** Groups are the planner's decomposition (roster/planner.md TASK GROUPS); the orchestrator never invents them mid-run.
+
+```
+PLANNER (A2) → task groups G1 G2 G3 … (numbers 1.1, 1.2, 2.1 … in the plan)
+
+ dispatch builders of Gi  (A3)
+        │
+ collect: disk-verified ## Result + QA (A5, wave gate)
+        │
+ group critique: blind critic over Gi artifacts (A6)
+        │
+   PASS ─┴─► COMMIT Gi (orchestrator-only, §B2 hygiene) ─┤──► next Gi
+        │              ▲                                 │
+   FAIL ─┴─► subagent_reinject(Gi) with the critic's     │
+             issues verbatim ────────────────────────────┘
+             (iteration cap = CONTRACT Rule 4; trip → ESCALATION.md, §C)
+
+ after the last group: run-level §A6 full-diff critique (UNCHANGED, final gate) → A7 merge → A8 report
+```
+
+**Additive-A6 guarantee.** Per-group critique (A6, scoped to that group's diff) is ADDITIVE and runs during the loop; it does NOT consume or replace the existing run-level §A6 critique. The run-level §A6 still executes over the whole assembled diff after the last group and remains the final gate before A7 merge, so A1–A8 semantics are unchanged.
+
+**1. Group commit (orchestrator-only).** Builders never `git commit`/`push` (knowledge/git-github-adoptions.md §2 rule 4; ORCHESTRATION §B2). After a group's critique passes, the orchestrator commits that group's artifacts using the **existing** full pre-commit protocol — `git fetch` → `git log HEAD..origin/main --oneline` drift check → re-read touched files (verify-before-fix) → commit → push → verify remote HEAD moved; **never** blind `git pull`; pull only if remote moved AND the tree is clean. The commit subject keeps the hook-enforced format from git-github-adoptions §3 and appends a group suffix to the run marker — unit commits use `type(scope): description [run <runid>]`, group commits use `type(scope): description [run <runid>:gN]`. Both are verified to pass the gate-10 commit-msg hook because they preserve the `[run <runid>` marker (verified hook-safe; orchestrator-checked against `.githooks/commit-msg`). `:gN` is a suffix inside the existing hook-accepted subject, never a replacement for `[run <runid>]`; `[run <runid>]` stays mandatory and the orphan-commit audit is unchanged. A commit whose group is still FAIL-pending is not made: never persist a failing group as if it were reviewed.
+
+**2. Critic stays blind and reject-by-default.** The group critic is the same `critic` role as A6 — dispatched on spec paths + output paths only, never builder identities or run history, verdicts reject-by-default. A9 does not create a new review role, panel, or SEC gate: the critic's existing SEC panel covers security claims (knowledge/security-adoptions.md). What is new is only the **cadence** (once per group instead of once per run) — the harness analogue of Roborev's `git post-commit` hook firing a background review on each task group's commit (research/adversarial-sdd/FINDINGS.md, Topic C/D).
+
+**3. Reinject on FAIL.** A group FAIL re-dispatches **that group's builder** via `subagent_reinject` (same subagent id — §B2 inline-fallback rule; never a fresh dispatch for the failed task), carrying the critic's issues verbatim and the resume wording ("partial work may exist at <output path>; continue from the last checkpoint"). This is the harness analogue of Roborev's `agent-hook` / `/roborev-fix` injecting review IDs while context is still fresh — the point of committing per group is that fixes land before flawed assumptions propagate into the next group (Anthropic, compounding errors across agent steps, cited in FINDINGS.md Topic D).
+
+**4. Circuit breakers unchanged.** A9 adds **no** new loop and **no** new cap:
+- per-group revision iterations count against **CONTRACT Rule 4** (max 3), the same single loop A6/§C already uses — it is not a second counter stacked on the run-level loop;
+- Rule 4 tripping mid-group → `tasks/<runid>/ESCALATION.md` written BEFORE escalating (§C escalation dump), commit nothing further for that group, and the §A Watchdog step (step 4) / §B2 next-message recovery behave exactly as they do today;
+- the inline-fallback threshold (10 sequential failures of the same run id) and `timeout_seconds` at tool maximum stay as in §B2.
+
+**5. Cross-model separation (mandatory, within existing Model economics).** Within the existing CONTRACT "Model economics" rule: for a group's critique dispatch, prefer a critic on a **different model family** than the builders that wrote the group — reviewer independence from writer context (Claude Code fresh-context reviewer; Roborev cross-vendor `review_agent` routing — FINDINGS.md Topic A/C). Cross-model separation (reviewer model family != the group's builder family) is mandatory and overrides the cheaper-model preference; the cheaper `model_id` option applies only where it still keeps the reviewer's family distinct from the builder's, consistent with CONTRACT model economics (default model kept for critics). Default model for design/security groups (§C hunts). No new dispatch mechanism: this is a `model_id` choice on the ordinary critic dispatch. If no model family distinct from the group's builder is available for the reviewer, fall back to the default model for the critique and record the reason in the group's `## Result` (and the run's RUN.md ledger); this is the only permitted exception and it must be recorded, never silent.
+
+**6. Right-size guardrail (anti-churn).** Cadence overhead is real: per-group critic dispatches cost tokens and Fowler's SDD critique warns against heavy multi-file workflows on trivial changes, while Roborev warns that a reviewer with no repo-specific guidance drives overengineering churn (FINDINGS.md Topic D). Therefore:
+- **small** (Rule 0): no cadence, no group commits.
+- **medium**: no cadence; §B's single cold critic pass is the review.
+- **large with <2 groups**: A1–A8 as-is; one run-level critic.
+- **fine commits**: when a group's builders finish in several small units, commit the group once at its critique PASS rather than per file — the harness analogue of Roborev `post_commit_batch_size` (FINDINGS.md Topic C). Groups are the unit of review; sub-group commits are allowed only when a group spans >30 min of work (§B2 unit sizing) and each such commit still passes §B2 hygiene intact.
+- Rebuttal path: a builder that judges a finding invalid documents the rebuttal in the task file's `## Result` / `## Addendum` (§D append-only) instead of silently fixing it — the harness analogue of `roborev job comment --rebuttal`; the critic's blocker still outranks the rebuttal until the orchestrator or the user overrules it.
+
+**7. SDD↔TDD done-of-done guard.** A group PASS commits that group only; the unit's definition of done is UNCHANGED — `check.sh` exit 0 plus a full-wave critic PASS (see knowledge/tdd-constitution.md and gates 1-15). The per-group commit is an intra-unit checkpoint, not a competing definition of done, and it does not alter the TDD red/green/refactor loop.
+
+**Non-goals (explicit):** no change to A1–A8 semantics; no new roster role; no new gate numbers (1–15 remain as knowledge/code-quality.md); no change to §D state hygiene, RUN.md, UNIT_LEDGER, §E smoke test, or the `runs/` merge/report flow. Rationale and sources: knowledge/adversarial-review-loop.md.
+
 ## B. Medium tasks
 
 Solo execution, but with one cold critic pass before reporting done — either a
