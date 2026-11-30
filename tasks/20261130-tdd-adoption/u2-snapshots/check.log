@@ -1,0 +1,15 @@
+== 1/4 ruff check (PEP8, line-length 100) ==
+All checks passed!
+ruff check: 0
+== 2/4 ruff format --check ==
+118 files already formatted
+ruff format --check: 0
+== 3/4 mypy on api/ (typed core; degrade gracefully if not configured) ==
+Success: no issues found in 2 source files
+mypy: 0
+== 4/4 pytest (quiet + fail-fast via [tool.pytest.ini_options] addopts) ==
+test DB: Postgres 127.0.0.1:5432
+.......................                                                  [100%]
+23 passed in 9.69s
+pytest: 0
+DONE: check.sh exit 0

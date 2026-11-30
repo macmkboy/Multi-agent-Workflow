@@ -1,0 +1,131 @@
+== 1/4 ruff check (PEP8, line-length 100) ==
+All checks passed!
+ruff check: 0
+== 2/4 ruff format --check ==
+118 files already formatted
+ruff format --check: 0
+== 3/4 mypy on api/ (typed core; degrade gracefully if not configured) ==
+api/db.py:57: error: Skipping analyzing "aiosqlite": module is installed, but missing library stubs or py.typed marker  [import-untyped]
+api/db.py:57: note: See https://mypy.readthedocs.io/en/stable/running_mypy.html#missing-imports
+api/db.py:321: error: List comprehension has incompatible type List[dict[str, Any] | None]; expected List[dict[str, Any]]  [misc]
+Found 2 errors in 1 file (checked 2 source files)
+mypy: 1
+== 4/4 pytest (quiet + fail-fast via [tool.pytest.ini_options] addopts) ==
+test DB: Postgres UNREACHABLE 127.0.0.1:5432 ([Errno 111] Connection refused)
+Start Termux PostgreSQL 18.7 first (knowledge/local-postgres.md):
+  PGD=/data/data/com.termux/files/usr/var/postgresql
+  pg_ctl -D $PGD -o "-c max_wal_senders=0 -c max_parallel_workers=0 -c shared_buffers=32MB -c listen_addresses=127.0.0.1" -l $PGD/server.log start
+E
+==================================== ERRORS ====================================
+___ ERROR at setup of test_reset_replaces_previous_slots_and_clears_bookings ___
+
+    @pytest.fixture(scope="session", autouse=True)
+    def postgres_reachable() -> None:
+        """Fail the whole session, loudly, when the test Postgres is down.
+    
+        Dependency-free: a stdlib TCP connect, because pg_isready does not exist in
+        this workspace and trusting it silently downgraded the suite before.
+        """
+        host, port = _host_port(TEST_DSN)
+        try:
+>           with socket.create_connection((host, port), timeout=5):
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/conftest.py:97: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/root/.local/share/uv/python/cpython-3.15-linux-aarch64-gnu/lib/python3.15/socket.py:883: in create_connection
+    raise exceptions[0]
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+address = ('127.0.0.1', 5432), timeout = 5, source_address = None
+all_errors = False
+
+    def create_connection(address, timeout=_GLOBAL_DEFAULT_TIMEOUT,
+                          source_address=None, *, all_errors=False):
+        """Connect to *address* and return the socket object.
+    
+        Convenience function.  Connect to *address* (a 2-tuple ``(host,
+        port)``) and return the socket object.  Passing the optional
+        *timeout* parameter will set the timeout on the socket instance
+        before attempting to connect.  If no *timeout* is supplied, the
+        global default timeout setting returned by :func:`getdefaulttimeout`
+        is used.  If *source_address* is set it must be a tuple of (host, port)
+        for the socket to bind as a source address before making the connection.
+        A host of '' or port 0 tells the OS to use the default. When a connection
+        cannot be created, raises the last error if *all_errors* is False,
+        and an ExceptionGroup of all errors if *all_errors* is True.
+        """
+    
+        host, port = address
+        exceptions = []
+        for res in getaddrinfo(host, port, 0, SOCK_STREAM):
+            af, socktype, proto, canonname, sa = res
+            sock = None
+            try:
+                sock = socket(af, socktype, proto)
+                if timeout is not _GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(timeout)
+                if source_address:
+                    sock.bind(source_address)
+>               sock.connect(sa)
+E               ConnectionRefusedError: [Errno 111] Connection refused
+
+/root/.local/share/uv/python/cpython-3.15-linux-aarch64-gnu/lib/python3.15/socket.py:868: ConnectionRefusedError
+
+The above exception was the direct cause of the following exception:
+
+self = <Coroutine test_reset_replaces_previous_slots_and_clears_bookings>
+
+    def setup(self) -> None:
+        runner_fixture_id = f"_{self._loop_scope}_scoped_runner"
+        if runner_fixture_id not in self.fixturenames:
+            self.fixturenames.append(runner_fixture_id)
+        # When loop factories are configured, resolve the loop factory
+        # fixture early so that a factory variant change cascades cache
+        # invalidation before any async fixture checks its cache.
+        hook_caller = self.config.hook.pytest_asyncio_loop_factories
+        if hook_caller.get_hookimpls():
+            _ = self._request.getfixturevalue(_asyncio_loop_factory.__name__)
+>       return super().setup()
+               ^^^^^^^^^^^^^^^
+
+.venv/lib/python3.15/site-packages/pytest_asyncio/plugin.py:565: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+.venv/lib/python3.15/site-packages/pytest_asyncio/plugin.py:934: in pytest_fixture_setup
+    return (yield)
+            ^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    @pytest.fixture(scope="session", autouse=True)
+    def postgres_reachable() -> None:
+        """Fail the whole session, loudly, when the test Postgres is down.
+    
+        Dependency-free: a stdlib TCP connect, because pg_isready does not exist in
+        this workspace and trusting it silently downgraded the suite before.
+        """
+        host, port = _host_port(TEST_DSN)
+        try:
+            with socket.create_connection((host, port), timeout=5):
+                return
+        except OSError as exc:
+>           raise RuntimeError(
+                f"test DB: Postgres UNREACHABLE at {host}:{port} ({exc}). "
+                "Start Termux PostgreSQL 18.7, then re-run:\n"
+                f"  {PG_START_COMMAND}\n"
+                "See /workspace/multiagent/knowledge/local-postgres.md."
+            ) from exc
+E           RuntimeError: test DB: Postgres UNREACHABLE at 127.0.0.1:5432 ([Errno 111] Connection refused). Start Termux PostgreSQL 18.7, then re-run:
+E             PGD=/data/data/com.termux/files/usr/var/postgresql
+E             pg_ctl -D $PGD -o "-c max_wal_senders=0 -c max_parallel_workers=0 -c shared_buffers=32MB -c listen_addresses=127.0.0.1" -l $PGD/server.log start
+E           See /workspace/multiagent/knowledge/local-postgres.md.
+
+tests/conftest.py:100: RuntimeError
+=========================== short test summary info ============================
+ERROR tests/test_booking_flows.py::test_reset_replaces_previous_slots_and_clears_bookings - RuntimeError: test DB: Postgres UNREACHABLE at 127.0.0.1:5432 ([Errno 111] Connection refused). Start Termux PostgreSQL 18.7, then re-run:
+  PGD=/data/data/com.termux/files/usr/var/postgresql
+  pg_ctl -D $PGD -o "-c max_wal_senders=0 -c max_parallel_workers=0 -c shared_buffers=32MB -c listen_addresses=127.0.0.1" -l $PGD/server.log start
+See /workspace/multiagent/knowledge/local-postgres.md.
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 error in 11.60s
+pytest: 1
+NOT DONE: check.sh exit 1 — see failures above
