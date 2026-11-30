@@ -53,3 +53,32 @@ Run `bash /workspace/multiagent/tools/bootstrap-tdd.sh /workspace/equityscout --
 then dispatch U1 (equityscout adoption) per PLAN.md with the generated skeletons as
 starting point; U1 builder must wire equityscout's real test commands per
 bootstrap-tdd-README.md follow-ups. Commit of these two tool files is orchestrator-only.
+
+## Proof outputs (builder final report, recorded by orchestrator 2026-11-30)
+
+Dry-run /workspace/clinic-booking-py — no clobbering:
+  CONSTITUTION.md: exists, skipping (use --force to replace)
+  scripts/check.sh: exists, skipping (use --force to replace)
+  tests/dsn_env.py: exists, skipping (use --force to replace)
+  summary: stack=mixed (python + node/ts) written=0 skipped=3 dry_run=1
+
+Throwaway scaffold, generated gate run:
+  ruff check (.): 0 | ruff format --check (.): 0
+  mypy: SKIPPED (no [tool.mypy] / mypy.ini in .; configure it and this stage turns on)
+  test DB: none (no Postgres dependency detected in this repo's manifests)
+  2 passed in 0.11s | pytest (.): 0
+  DONE: check.sh exit 0
+
+Postgres variant (psycopg declared, tests/dsn_env.py scaffolded):
+  default:  ok | 127.0.0.1 | 5433 | clinic_test | clinic | <empty>   (0x1f fields intact)
+  prod URL: refused (postgres://svc@db.example.com:5432/proddb) — password gone, leak scan 0
+  ambient:  ambient DATABASE_URL rejected (host not loopback); scratch default used instead
+  gate with prod env: test DB: DSN RULE REFUSED (exit 2); pytest: SKIPPED; NOT DONE exit 1
+  gate vs scratch cluster: test DB: Postgres 127.0.0.1:5433 database clinic_test (accepting connections) -> DONE: check.sh exit 0
+  --force regeneration also demonstrated
+
+Self-test defects caught and fixed in the tool: TEST_DSN_DEFAULT exceeded the 100-col format
+budget after substitution (wrapped); the refusal path double-echoed the note (now printed only on
+the ok path). Project-root detection corrected to the pytest-configured manifest dir (`backend`
+over `core`/`data` for EquityScout). Constitution body verified byte-identical to
+knowledge/tdd-constitution.md from line 2. Scratch trees created and deleted. No git writes.
