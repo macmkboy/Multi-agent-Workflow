@@ -5,15 +5,24 @@
 # knowledge/tdd-constitution.md; quality floor: knowledge/code-quality.md gates 1-15).
 #
 # USAGE
-#   bash bootstrap-tdd.sh <repo-path> [--dry-run] [--force] [-h|--help]
+#   bash bootstrap-tdd.sh <repo-path> [--dry-run] [--force]
+#                         [--test-db NAME] [--test-user NAME] [-h|--help]
 #     <repo-path>   absolute path of the repo to adopt the gate (depth-2 scan)
 #     --dry-run     detect + plan + report; write nothing
 #     --force       replace existing CONSTITUTION.md / scripts/check.sh / tests/dsn_env.py
+#     --test-db     scratch database the generated DSN rule points at. Default: derived
+#                   from THIS repo's name (my-repo -> my_repo_test). Flags accept either
+#                   "--test-db NAME" or "--test-db=NAME".
+#     --test-user   Postgres role for that database. Default: derived repo name.
+#     Precedence for both: flag > BOOTSTRAP_TEST_DB / BOOTSTRAP_TEST_USER env > derivation.
+#     The generated tests/dsn_env.py keeps its own runtime override (TEST_DSN_DEFAULT),
+#     so a repo can retarget its scratch DSN without re-running the scaffolder.
 #
 # WHAT IT DOES
 #   Detects the stack (python/uv, node/ts, mixed; Postgres usage from manifests) and
 #   scaffolds, for that stack: CONSTITUTION.md, scripts/check.sh, and - for
-#   Python+Postgres repos - tests/dsn_env.py (the proven single-DSN test rule).
+#   Python+Postgres repos - tests/dsn_env.py (the proven single-DSN test rule, whose
+#   scratch database name belongs to the repo being scaffolded, never to another project).
 #   Every phase echoes what it did. Idempotent: a re-run reports "exists, skipping".
 #
 # WHAT IT DELIBERATELY DOES NOT DO
@@ -27,7 +36,7 @@
 # =====================================================================================
 set -uo pipefail
 
-USAGE="usage: bash bootstrap-tdd.sh <absolute-repo-path> [--dry-run] [--force] [-h|--help]"
+USAGE="usage: bash bootstrap-tdd.sh <absolute-repo-path> [--dry-run] [--force] [--test-db NAME | --test-db=NAME] [--test-user NAME | --test-user=NAME] [-h|--help]"
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 usage_die() { printf 'ERROR: %s\n%s\n' "$*" "$USAGE" >&2; exit 2; }
@@ -37,11 +46,17 @@ log() { printf '%s\n' "$*"; }
 REPO=""
 DRY_RUN=0
 FORCE=0
+TEST_DB_ARG=""
+TEST_USER_ARG=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) log "$USAGE"; exit 0 ;;
     --dry-run) DRY_RUN=1 ;;
     --force) FORCE=1 ;;
+    --test-db) [ $# -ge 2 ] || usage_die "--test-db needs a value"; TEST_DB_ARG="$2"; shift ;;
+    --test-db=*) TEST_DB_ARG="${1#--test-db=}" ;;
+    --test-user) [ $# -ge 2 ] || usage_die "--test-user needs a value"; TEST_USER_ARG="$2"; shift ;;
+    --test-user=*) TEST_USER_ARG="${1#--test-user=}" ;;
     -*) usage_die "unknown option: $1" ;;
     *)
       [ -z "$REPO" ] || usage_die "expected exactly one repo path (got: $1)"
@@ -62,19 +77,46 @@ CANON="$TOOLS_DIR/../knowledge/tdd-constitution.md"
 PGTOOL="$TOOLS_DIR/pg-local.sh"
 DATE="$(date -u +%Y-%m-%d)"
 
-# Scratch-cluster DSN for the scaffolded test rule. Read from pg-local.sh when present
-# (it prints a credential-free loopback DSN); never read from any .env.
-SCRATCH_DSN="postgres://clinic@127.0.0.1:5433/clinic_test"
+# Scratch test-database identity for the scaffolded DSN rule. The database and role
+# belong to THIS repo (derived from its name - a generic tool must not bake in another
+# project's database names); a flag beats an environment override, which beats derivation.
+# Host and port come from pg-local.sh when present (credential-free loopback endpoint);
+# nothing here ever reads a .env.
+normalise_ident() { # lowercase, non-alphanumerics collapsed to _, trimmed at both ends
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9]/_/g' -e 's/_\{2,\}/_/g' -e 's/^_//' -e 's/_$//'
+}
+is_pg_ident() { # Postgres identifier: [a-z_][a-z0-9_]* and at most 63 characters
+  case "$1" in [a-z_][a-z0-9_]*) [ "${#1}" -le 63 ] && return 0 ;; esac
+  return 1
+}
+REPO_IDENT="$(normalise_ident "$REPO_NAME")"
+TEST_DB="${REPO_IDENT}_test"; TEST_DB_SOURCE="derived from repo name"
+TEST_USER="$REPO_IDENT"; TEST_USER_SOURCE="derived from repo name"
+if [ -n "${BOOTSTRAP_TEST_DB:-}" ]; then TEST_DB="$BOOTSTRAP_TEST_DB"; TEST_DB_SOURCE="env BOOTSTRAP_TEST_DB"; fi
+if [ -n "${BOOTSTRAP_TEST_USER:-}" ]; then TEST_USER="$BOOTSTRAP_TEST_USER"; TEST_USER_SOURCE="env BOOTSTRAP_TEST_USER"; fi
+if [ -n "$TEST_DB_ARG" ]; then TEST_DB="$TEST_DB_ARG"; TEST_DB_SOURCE="--test-db flag"; fi
+if [ -n "$TEST_USER_ARG" ]; then TEST_USER="$TEST_USER_ARG"; TEST_USER_SOURCE="--test-user flag"; fi
+is_pg_ident "$TEST_DB" || usage_die "test database name is not a valid Postgres identifier ($TEST_DB_SOURCE): $TEST_DB - use --test-db with [a-z_][a-z0-9_]*, max 63 chars"
+is_pg_ident "$TEST_USER" || usage_die "test role name is not a valid Postgres identifier ($TEST_USER_SOURCE): $TEST_USER - use --test-user with [a-z_][a-z0-9_]*, max 63 chars"
+
+SCRATCH_HOST="127.0.0.1"
+SCRATCH_PORT="5433"
 if [ -x "$PGTOOL" ]; then
   probed_dsn="$(bash "$PGTOOL" dsn 2>/dev/null | head -n1)"
-  if [ -n "$probed_dsn" ]; then SCRATCH_DSN="$probed_dsn"; fi
+  if [ -n "$probed_dsn" ]; then
+    endpoint="${probed_dsn#*://}"; endpoint="${endpoint##*@}"
+    host_part="${endpoint%%:*}"; port_part="${endpoint#*:}"; port_part="${port_part%%/*}"
+    [ -n "$host_part" ] && SCRATCH_HOST="$host_part"
+    case "$port_part" in ''|*[!0-9]*) ;; *) SCRATCH_PORT="$port_part" ;; esac
+  fi
 fi
-SCRATCH_PORT="${SCRATCH_DSN#*://}"; SCRATCH_PORT="${SCRATCH_PORT##*:}"; SCRATCH_PORT="${SCRATCH_PORT%%/*}"
-case "$SCRATCH_PORT" in ''|*[!0-9]*) SCRATCH_PORT=5433 ;; esac
-SCRATCH_DB="${SCRATCH_DSN##*/}"; SCRATCH_DB="${SCRATCH_DB%%\?*}"
-[ -n "$SCRATCH_DB" ] || SCRATCH_DB="test"
+case "$SCRATCH_HOST" in 127.0.0.1|localhost|::1) ;; *) die "pg-local.sh reported a non-loopback scratch host ($SCRATCH_HOST); refusing to bake a remote endpoint into a test gate" ;; esac
+SCRATCH_DSN="postgres://${TEST_USER}@${SCRATCH_HOST}:${SCRATCH_PORT}/${TEST_DB}"
+SCRATCH_DB="$TEST_DB"
 
 log "bootstrap-tdd: repo=$REPO dry_run=$DRY_RUN force=$FORCE date=$DATE"
+log "  scratch identity: database $TEST_DB as role $TEST_USER on $SCRATCH_HOST:$SCRATCH_PORT (db source: $TEST_DB_SOURCE; role source: $TEST_USER_SOURCE)"
+log "  note: pg_isready proves only that the server listens - create $TEST_DB once on the scratch cluster before its first database test (bootstrap-tdd-README.md follow-up 4)"
 
 # ---- phase 1: stack detection ---------------------------------------------------------
 log "phase 1: stack detection"
@@ -245,7 +287,8 @@ write_constitution() {
     fi
     if [ "$TEST_DB_MODE" = "postgres" ]; then
       printf '> - Postgres test backend: yes; the single DSN rule lives in %s/tests/dsn_env.py;\n' "$PY_ROOT"
-      printf '>   scratch cluster: %s (credential-free; see knowledge/local-postgres.md)\n' "$SCRATCH_DSN"
+      printf '>   this repo'\''s scratch database: %s as role %s on %s:%s (credential-free; provision it\n' "$TEST_DB" "$TEST_USER" "$SCRATCH_HOST" "$SCRATCH_PORT"
+      printf '>   once and start it with %s - see knowledge/local-postgres.md)\n' "$PGTOOL"
     else
       printf '> - Postgres test backend: no (no Postgres dependency found in the manifests)\n'
     fi
@@ -322,10 +365,16 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
   # (the 0x1f lesson). Keep IFS=$'\x1f' here.
   local dsn_status host port db user socket_dir note
   IFS=$'\x1f' read -r dsn_status host port db user socket_dir note <<< "$dsn_line"
-  if [ "$dsn_rc" -ne 0 ] || [ "${dsn_status:-}" != "ok" ]; then
+  if [ "${dsn_status:-}" = "refused" ]; then  # the module's own verdict field
     status=1
     echo "test DB: DSN RULE REFUSED (tests/dsn_env.py exit $dsn_rc): ${note:-$dsn_line}"
     echo "pytest: SKIPPED (the DSN rule refused before any test could run)"
+    return 0
+  fi
+  if [ "$dsn_rc" -ne 0 ] || [ "${dsn_status:-}" != "ok" ]; then
+    status=1  # a broken toolchain is reported as unresolved, never dressed up as a refusal
+    echo "test DB: UNRESOLVED (tests/dsn_env.py exit $dsn_rc printed no field line): $dsn_line"
+    echo "pytest: SKIPPED (the test backend could not be named)"
     return 0
   fi
   if [ -n "${note:-}" ]; then echo "test DB: $note"; fi
@@ -452,8 +501,8 @@ write_dsn_env() {
   cat > "$T_DSN" <<'GENERATED_DSN'
 """The one DSN rule for this repo's test gate (scaffolded by bootstrap-tdd.sh).
 
-Shape copied from the proven rule in clinic-booking-py, which was written after
-critic findings F-1 and F-2: the bash probe must NOT re-parse URLs on its own
+Shape copied from the proven rule established in the 20261130 TDD adoption pilot,
+written after critic findings F-1 and F-2: the bash probe must NOT re-parse URLs on its own
 (then suite and gate drift), and "production" is defined structurally as
 "not loopback and not a unix socket", not as a vendor hostname match.
 
@@ -463,8 +512,11 @@ Precedence (highest first):
   2. DATABASE_URL       accepted only when it is already loopback AND names a
                         *_test database; anything else is ignored with a note. The
                         ambient environment may never retarget the test gate.
-  3. TEST_DSN_DEFAULT   the workspace scratch DSN (overridable; default is the
-                        shimmed cluster described in knowledge/local-postgres.md).
+  3. TEST_DSN_DEFAULT   this repo's scratch DSN. The database name and role are
+                        derived from the repo at scaffold time (overridden by
+                        --test-db / --test-user or BOOTSTRAP_TEST_DB /
+                        BOOTSTRAP_TEST_USER) and retargetable at run time through
+                        the TEST_DSN_DEFAULT environment variable.
 
 Wire tests/conftest.py to call resolve_test_dsn(); scripts/check.sh asks this
 module for the probe target. One module, one precedence, both callers.
@@ -572,8 +624,9 @@ def _production_refusal(target: PgTarget) -> ProductionDatabaseError:
         "refusing production database: TEST_DATABASE_URL points at "
         f"{target.describe()} ({target.redacted()}). Tests only ever run against "
         "loopback Postgres (127.0.0.1, localhost, ::1) or a unix socket. Point "
-        "TEST_DATABASE_URL at a disposable *_test database such as the workspace "
-        f"scratch cluster ({TEST_DSN_DEFAULT}); see knowledge/local-postgres.md."
+        "TEST_DATABASE_URL at this repo's own scratch database "
+        f"{SCRATCH_DATABASE} via {TEST_DSN_DEFAULT} - never a database belonging to "
+        "another project; see knowledge/local-postgres.md."
     )
 
 
