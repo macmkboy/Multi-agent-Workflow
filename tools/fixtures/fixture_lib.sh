@@ -60,14 +60,46 @@ poison_env() {  # make every outbound path a gate could take unreachable; loopba
 # has a final stage (no_scratch_leftovers) that fails the gate if any of them survives the run. Override
 # the root with BOOT_TDD_SCRATCH_ROOT; nothing here writes outside it.
 SCRATCH_ROOT="${BOOT_TDD_SCRATCH_ROOT:-/workspace/_scratch_boot_tdd}"
-FIXTURE_NAMES="precedence node_fail_closed ts_local_compiler db_existence"
+
+# The fixture inventory is DERIVED from the fixtures directory itself (CRITIC-BOOTSTRAP-R5 finding 1):
+# every *.sh here except this library is a fixture, and tools/check.sh runs exactly this list. There is
+# no hand-maintained second copy, so a new fixture file registers itself the moment it lands here and
+# can never be scanned-but-never-executed.
+fixtures_dir() {  # no args. Absolute directory holding this library.
+  cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd
+}
+
+fixture_names() {  # no args. Fixture names = fixtures/*.sh minus this library, sorted.
+  local d f
+  d="$(fixtures_dir)" || { echo "  FAIL cannot locate the fixtures directory" >&2; return 1; }
+  for f in "$d"/*.sh; do
+    [ -f "$f" ] || continue
+    [ "$(basename "$f")" = "fixture_lib.sh" ] && continue
+    basename "$f" .sh
+  done
+}
+
+FIXTURE_NAMES="$(fixture_names)"
 
 scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and SCRATCH_PARENT (its parent).
-  local name="$1"
+  local name="$1" stale
   SCRATCH_PARENT="$SCRATCH_ROOT/$name"
   if ! mkdir -p "$SCRATCH_PARENT"; then
     echo "  FAIL cannot create scratch parent $SCRATCH_PARENT"
     return 1
+  fi
+  # Abnormal-exit recovery (gate 12, CRITIC-BOOTSTRAP-R5 finding 2): a fixture killed mid-run (SIGKILL,
+  # OOM, harness teardown) cannot clean up, and its mktemp dir would sit inside this parent forever,
+  # making every later run print "scratch parent not empty" and hold the leftover stage red until a
+  # human intervenes. Sweep the stale entries FIRST. Scope is strictly this fixture's own private parent
+  # ($SCRATCH_ROOT/<fixture>, inside the declared BOOT_TDD_SCRATCH_ROOT namespace) - the same directory
+  # scratch_remove already owns and rmdirs - so no user content can be in it by contract. Leftovers at
+  # the PARENT level (an unexpected /workspace/_scratch_boot* tree) are never swept here; the leftover
+  # stage in tools/check.sh still fails on them.
+  stale="$(find "$SCRATCH_PARENT" -mindepth 1 -maxdepth 1 -print 2>/dev/null)"
+  if [ -n "$stale" ]; then
+    rm -rf -- "$SCRATCH_PARENT"/* || echo "  FAIL could not sweep stale entries under $SCRATCH_PARENT"
+    echo "  swept $(printf '%s\n' "$stale" | grep -c .) stale entr(y|ies) under $SCRATCH_PARENT"
   fi
   TMP="$(mktemp -d "$SCRATCH_PARENT/XXXXXX")"
   if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then

@@ -236,7 +236,9 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX3-STATUS.md`.
    its own exit code: `bash -n` over every shell file in `tools/` and `tools/fixtures/`,
    `no foreign project names`, then the four fixtures. Invariants: no Docker, no network, no git
    writes. Last line is `DONE: tools/check.sh exit 0` or `NOT DONE: ...`.
-4. **Fixtures (`tools/fixtures/`), all re-runnable and self-cleaning:**
+4. **Fixtures (`tools/fixtures/`), all re-runnable and self-cleaning (normal exits remove everything
+   they created; abnormal exits are recovered by `scratch_make`'s parent sweep, see the TOOLS-GATE1
+   note below):**
    - `precedence.sh` - flag > env > derivation in all four combinations, and proof the winning
      identity is what lands in the generated `tests/dsn_env.py`.
    - `db_existence.sh` - absent object -> `NOT FOUND` + exit 1, then provisioned -> `EXISTS` + exit

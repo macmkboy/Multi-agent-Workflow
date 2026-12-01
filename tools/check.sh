@@ -77,12 +77,25 @@ no_scratch_leftovers() {  # fixtures own their scratch trees and must remove the
   return 0
 }
 
+run_fixtures() {  # run every fixture, driven by the ONE inventory in fixtures/fixture_lib.sh, which is
+  # derived from the fixtures directory itself (CRITIC-BOOTSTRAP-R5 finding 1: the four run_stage lines
+  # that used to live here were a second copy, and a fixture added to the directory would be listed by
+  # the leftover stage yet never executed). Adding a fixture file now registers it automatically.
+  local name executed=0
+  for name in $FIXTURE_NAMES; do
+    run_stage "fixture $name" bash "fixtures/$name.sh"
+    executed=$((executed + 1))
+  done
+  if [ "$executed" -eq 0 ]; then
+    echo "  FAIL no fixtures found in fixtures/ - the derived inventory is empty"
+    status=1
+  fi
+  return 0
+}
+
 run_stage "bash -n (tools + fixtures)" syntax_all
 run_stage "no foreign project names" no_foreign_names
-run_stage "fixture precedence" bash fixtures/precedence.sh
-run_stage "fixture node_fail_closed" bash fixtures/node_fail_closed.sh
-run_stage "fixture ts_local_compiler" bash fixtures/ts_local_compiler.sh
-run_stage "fixture db_existence" bash fixtures/db_existence.sh
+run_fixtures
 run_stage "no fixture scratch left behind" no_scratch_leftovers
 
 if [ "$status" -eq 0 ]; then
