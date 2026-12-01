@@ -285,3 +285,7 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
   creating or sweeping anything, so the sweep target is always strictly one fixture's own parent.
 - Sweep failure fails the stage: a sweep that cannot complete makes `scratch_make` return 1 (the fixture
   exits 1, the stage prints its non-zero code) instead of only printing FAIL.
+
+- Warm-up stage: `tools/check.sh` runs `pg-local.sh ensure` once (idempotent) before any fixture
+  scaffolds, closing the cold-start race that made the first gate run after a cluster stop red
+  (TOOLS-GATE2 flake capture).

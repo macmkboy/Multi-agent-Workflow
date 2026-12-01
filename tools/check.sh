@@ -109,7 +109,16 @@ inventory_covers_fixtures() {  # nothing under fixtures/ may sit unrecognised (T
 
 run_stage "bash -n (tools + fixtures)" syntax_all
 run_stage "fixture inventory covers every file in fixtures/" inventory_covers_fixtures
+warm_scratch_cluster() {  # one warm-up of the shared scratch cluster before any fixture scaffolds (TOOLS-GATE2 flake capture)
+  local out rc
+  out="$(bash pg-local.sh ensure 2>&1)"; rc=$?
+  printf '%s\n' "$out" | sed 's/^/  /'
+  if [ "$rc" -ne 0 ]; then echo "  FAIL scratch cluster could not be started"; fi
+  return "$rc"
+}
+
 run_stage "no foreign project names" no_foreign_names
+run_stage "fixture scratch cluster (pg-local ensure)" warm_scratch_cluster
 run_fixtures
 run_stage "no fixture scratch left behind" no_scratch_leftovers
 

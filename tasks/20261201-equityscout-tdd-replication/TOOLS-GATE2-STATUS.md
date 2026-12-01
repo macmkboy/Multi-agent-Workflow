@@ -368,3 +368,201 @@ scratch trees under /workspace: /workspace/_scratch_tg2 [end]
  M tools/check.sh
  M tools/fixtures/fixture_lib.sh
 == proof script done 2026-12-01T08:13:17+00:00
+
+## Step 7 — flake round, direct (after orchestrator commit 06eee04)
+- Round-2 note: proof2.sh launched via nohup did not survive this harness; nothing from it landed in this file. It is removed below; this round works directly.
+### finding-4 runtime baseline: unremovable stale set (60000 entries > ARG_MAX 2097152; chattr +i is EPERM in this proot)
+fixtures/fixture_lib.sh: line 101: /usr/bin/rm: Argument list too long
+  FAIL could not sweep stale entries under /workspace/_scratch_tg2c/_scratch_boot_tdd_unp/zz_sweep_probe
+  swept 60000 stale entr(y|ies) under /workspace/_scratch_tg2c/_scratch_boot_tdd_unp/zz_sweep_probe
+UNPATCHED sweep-failure probe: scratch_make rc=0
+UNPATCHED verdict: sweep failure printed FAIL but was NOT propagated (LEAK)
+bash -n check.sh with warm stage: 0
+### finding-4 post-fix runtime probe (committed sweep-failure branch)
+### finding-4 post-fix runtime probe (committed library; 42000-entry stale set — reduced from 60000 for this slow FS, mechanism identical)
+### finding-4 post-fix runtime probe (42000-entry stale set; 60000 was reduced for this slow FS, mechanism identical)
+
+## Step 8 — closing round: residual audit, patched sweep probe, cold fixed-gate run, teardown
+cluster at round start: PG DOWN 127.0.0.1:5433
+fixture-name-pattern databases:
+psql: error: connection to server at "127.0.0.1", port 5433 failed: Connection refused
+	Is the server running on that host and accepting TCP/IP connections?
+fixture-name-pattern roles:
+psql: error: connection to server at "127.0.0.1", port 5433 failed: Connection refused
+	Is the server running on that host and accepting TCP/IP connections?
+pg_ctl: could not send stop signal (PID: 30361): No such process
+cluster before cold fixed-gate run: PG DOWN 127.0.0.1:5433
+### finding-4 patched-side runtime probe v3 (8000 x 235-char stale names > ARG_MAX 2097152; cleanup via python rmtree because rm storms choke this FS layer)
+fixtures/fixture_lib.sh: line 148: /usr/bin/rm: Argument list too long
+  FAIL could not sweep stale entries under /workspace/_s_fin/_scratch_boot_tdd_p/zz_sweep_probe - a failed sweep must fail the fixture, not merely be printed
+PATCHED sweep-failure probe: scratch_make rc=1
+PATCHED verdict: sweep failure propagated to the fixture (FIXED)
+### cold run of the FIXED gate (cluster verified DOWN before this call; the same cold situation was red un-fixed in Step 4b) rc=0
+== bash -n (tools + fixtures) ==
+  bash -n bootstrap-tdd.sh: 0
+  bash -n check.sh: 0
+  bash -n pg-local.sh: 0
+  bash -n fixtures/db_existence.sh: 0
+  bash -n fixtures/fixture_lib.sh: 0
+  bash -n fixtures/node_fail_closed.sh: 0
+  bash -n fixtures/precedence.sh: 0
+  bash -n fixtures/ts_local_compiler.sh: 0
+bash -n (tools + fixtures): 0
+== fixture inventory covers every file in fixtures/ ==
+  every file under fixtures/ is the library or a top-level *.sh fixture
+fixture inventory covers every file in fixtures/: 0
+== no foreign project names ==
+  clean bootstrap-tdd.sh
+  clean bootstrap-tdd-README.md
+  clean fixtures/db_existence.sh
+  clean fixtures/fixture_lib.sh
+  clean fixtures/node_fail_closed.sh
+  clean fixtures/precedence.sh
+  clean fixtures/ts_local_compiler.sh
+  exclusions, declared rather than hidden:
+  - only the path shape tasks/<run-id>/ (this repo's own provenance links, e.g.
+    tasks/20261201-equityscout-tdd-replication/...): the shape is blanked out first and the REST
+    of the line is still scanned, so a line carrying the run id together with a genuine foreign
+    reference is still caught (CRITIC-BOOTSTRAP-R4 finding 5);
+  - check.sh itself, which has to name the four strings in order to search for them;
+  - pg-local.sh, this harness's scratch-cluster control script: never shipped into a
+    generated repo, and its scratch identity predates this tool (knowledge/local-postgres.md).
+no foreign project names: 0
+== fixture scratch cluster (pg-local ensure) ==
+  PG UP 127.0.0.1:5433
+fixture scratch cluster (pg-local ensure): 0
+== fixture db_existence ==
+  ok   scaffold succeeds (exit 0)
+  -- run 1: resolved database does not exist, network poisoned --
+    gate| == ruff check (.) ==
+    gate| ruff check (.): 0
+    gate| == ruff format --check (.) ==
+    gate| ruff format --check (.): 0
+    gate| test DB: DSN resolved by uv run --no-sync python -m dsn_env
+    gate| test DB: server 127.0.0.1:5433 accepting connections (pg_isready rc=0; listening is not the same as existing)
+    gate| test DB: dbgate_fix3_test NOT FOUND on 127.0.0.1:5433 (role dbgate_fix3 does not exist on the scratch cluster)
+    gate| pytest: SKIPPED (its scratch database dbgate_fix3_test does not exist; provisioning it is the fix, weakening this stage is not)
+    gate| NOT DONE: check.sh exit 1 - see failures above
+  ok   absent database exits 1 (exit 1)
+  ok   DSN resolved with no driver install
+  ok   probe names the database and endpoint
+  ok   provisioning command is printed
+  ok   admin role described as a role name, not a credential
+  ok   pytest is skipped rather than run blind
+  ok   an absent database is never DONE
+  ok   provisioning the throwaway role and database succeeds (exit 0)
+  -- run 2: same poisoned network, database now exists --
+    gate| == ruff check (.) ==
+    gate| ruff check (.): 0
+    gate| == ruff format --check (.) ==
+    gate| ruff format --check (.): 0
+    gate| test DB: DSN resolved by uv run --no-sync python -m dsn_env
+    gate| test DB: server 127.0.0.1:5433 accepting connections (pg_isready rc=0; listening is not the same as existing)
+    gate| test DB: dbgate_fix3_test EXISTS on 127.0.0.1:5433 as role dbgate_fix3 (psql select 1 -> 1)
+    gate| == pytest (.) ==
+    gate| pytest (.): 0
+    gate| DONE: check.sh exit 0
+  ok   probe reports the database EXISTS
+  ok   the suite ran
+  ok   existing database exits 0 (exit 0)
+  ok   the gate prints the DONE verdict
+db_existence: assertions green
+fixture db_existence: 0
+== fixture node_fail_closed ==
+  ok   scaffold of the test-less package succeeds (exit 0)
+  ok   node package with no test script exits 1 (exit 1)
+  ok   it names the reason
+  ok   it prints the NOT DONE verdict
+  ok   it is not dressed up as done
+  ok   scaffold of the wired package succeeds (exit 0)
+  ok   node package wired to node --test exits 0 (exit 0)
+  ok   the test stage ran and passed
+  ok   it prints the DONE verdict
+node_fail_closed: assertions green
+fixture node_fail_closed: 0
+== fixture precedence ==
+  ok   case A (no flag, no env) runs (exit 0)
+  ok   case A derives database and role from the repo name
+  ok   case A cites derivation as the source
+  ok   case B (env only) runs (exit 0)
+  ok   case B takes the env pair
+  ok   case B cites the env as the source
+  ok   case C (flag only) runs (exit 0)
+  ok   case C takes the flag pair
+  ok   case C cites the flag as the source
+  ok   case D (flag AND env) runs (exit 0)
+  ok   case D the flag pair wins
+  ok   case D the env pair does not win
+  ok   case D no env source is cited
+  ok   case E writes the repo (exit 0)
+  ok   case E the written DSN rule carries the flag role
+  ok   case E the written DSN rule carries the flag database
+  ok   case E the written DSN rule ignores the env pair
+  ok   case E the generated gate parses
+precedence: assertions green
+fixture precedence: 0
+== fixture ts_local_compiler ==
+  ok   scaffold of the TS package succeeds (exit 0)
+  ok   TS package with no repo-local compiler exits 1 (exit 1)
+  ok   the red stage is named
+  ok   the gate says it will not fetch a compiler
+  ok   no registry error means no fetch was attempted
+  ok   no refused proxy connection was attempted
+  ok   no DNS failure was attempted
+  ok   the generated gate contains no npx command (npx appears only inside prose)
+  ok   scaffold of the second TS package succeeds (exit 0)
+  ok   TS package with a repo-local compiler exits 0 (exit 0)
+  ok   it prints the DONE verdict
+  ok   the repo-local compiler received --project
+  ok   the repo-local compiler received --noEmit
+  ok   the repo-local compiler received the tsconfig path
+ts_local_compiler: assertions green
+fixture ts_local_compiler: 0
+== no fixture scratch left behind ==
+  clean: no scratch tree left under /workspace/_scratch_boot*
+    (expected root /workspace/_scratch_boot_tdd plus one parent per fixture: db_existence
+node_fail_closed
+precedence
+ts_local_compiler)
+no fixture scratch left behind: 0
+DONE: tools/check.sh exit 0
+### final teardown (cluster up from the gate run; audit, drop any fixture residue, stop)
+fixture-name-pattern databases:
+ datname 
+---------
+(0 rows)
+
+fixture-name-pattern roles:
+ rolname 
+---------
+(0 rows)
+
+waiting for server to shut down.... done
+server stopped
+FINAL cluster status: PG DOWN 127.0.0.1:5433
+## Step 9 — dispositions, flake verdict, acceptance, gates 1-15, closeout
+- FS note: the 42k-entry probe teardown and cleanups injected thousands of 'Function not implemented' rm-storm lines into this file; a filter removed them (7999 -> 543 lines). The genuine baseline line '/usr/bin/rm: Argument list too long' was kept. The sweep-failure probes therefore use long-named entries (8000) with python-rmtree cleanup.
+
+### Finding dispositions
+- Finding 1 (non-.sh and subdirectory fixtures silently ignored): FIXED. New gate stage 'fixture inventory covers every file in fixtures/' (inventory_covers_fixtures in tools/check.sh; unrecognised_files in tools/fixtures/fixture_lib.sh, reading the same directory the inventory derives from) names sub/zz_sub.sh ('fixture in a subdirectory (the *.sh inventory is not recursive) - found, NOT run') and zz_bad.bash ('fixture-shaped file with the wrong extension - found, NOT run'), exits 1, gate NOT DONE. Proofs: Step 4b copy gate 'fixture inventory covers every file in fixtures/: 1' naming both; Step 4a 'unrecognised:' listing both.
+- Finding 2 (fixture overriding its own scratch root; debris invisible to the leftover stage): FIXED. SCRATCH_NAMESPACE='_scratch_boot*' token + scratch_root_ok guard at the top of scratch_make refuses a root outside the namespace, naming the fixture and the root, before anything is created. Proof: Step 2 baseline rc=0 with debris under altroot and leftover scan EMPTY vs Step 4a post-fix 'FAIL zz_alt: scratch root outside the declared _scratch_boot* namespace: /workspace/_scratch_tg2/altroot', rc=1, SCRATCH_PARENT <unset>.
+- Finding 3 (empty-name sweep wiping siblings; broad root wiping foreign directories): FIXED. fixture_name_ok refuses an empty or malformed name before mkdir or sweep; the namespace guard keeps the sweep target strictly inside one fixture's own parent. Proof: Step 2 baseline '3a: sibling WIPED' and '3b: foreign victim WIPED' vs Step 4a post-fix refusal (rc=1) with '3a: sibling SURVIVED' and '3b: foreign victim SURVIVED'.
+- Finding 4 (failed sweep prints FAIL but does not fail the stage): FIXED. The sweep branch is now 'if ! rm -rf -- "$SCRATCH_PARENT"/*; then <FAIL> return 1; fi'; scratch_make rc 1 -> fixture 'scratch_make x || exit 1' -> stage prints non-zero. Runtime proofs, both sides, genuine rm failures: Step 7 UNPATCHED probe (fixture_lib.sh line 101 '/usr/bin/rm: Argument list too long' -> FAIL printed, scratch_make rc=0 = LEAK) and Step 8 PATCHED probe v3 (fixture_lib.sh line 148, same E2BIG failure -> 'FAIL could not sweep stale entries ... - a failed sweep must fail the fixture, not merely be printed', scratch_make rc=1 = FIXED).
+
+### Flake conclusion: FLAKE WITH CAUSE (reproduced with full capture); gate-side defect fixed
+- Reproduction: the Step 4b copy-level gate ran with the shared scratch cluster DOWN at start — pg.log: clean shutdown 07:57:02 ('database system is shut down'), next start only 08:08:52.641 'starting PostgreSQL 18.7' / 08:08:53.027 'ready to accept connections', i.e. the cluster came up mid-run via the db fixture's own pg-local ensure. That cold run went red on all four scaffold fixtures (db_existence 11, node_fail_closed 8, precedence 15, ts_local_compiler 10 assertion failures, all in the 'scaffold got exit 1, then 127' pattern), gate NOT DONE rc 1.
+- Warm reruns green: Step 5 attempts 1-5, rc 0, cluster continuously UP — pg.log records no shutdown or startup between 08:08:53 and the 08:13:16 'received fast shutdown request' (own teardown), and every attempt's ps capture lists the same postgres process tree. The concurrent-session mid-fixture stop is therefore not observed in the captured window; the critic's red run 1 sat in the identical cold-start context (their own 'pg-local.sh stop -> server stopped' immediately before their runs) but their capture was deleted, so their trigger is inferred, not proven.
+- Gate-side defect and fix: fixture scaffolds raced cluster readiness. No fixture assertion changed. tools/check.sh gains stage 'fixture scratch cluster (pg-local ensure)' (one idempotent pg-local.sh ensure per gate run) ahead of all fixture stages. Cold run of the fixed gate (Step 8): rc=0, every stage 0. If a concurrent session ever stops the cluster mid-run, it now surfaces at the named warm-up stage rather than as an intermittent fixture assertion.
+
+### Acceptance record
+- bash -n on every shell file under tools/ and tools/fixtures/: 8 files, all 0 (Acceptance A).
+- Real-tree gate: Step 5 attempts 1-5 all rc 0 (warm cluster); Step 8 cold run of the fixed gate rc 0 (stage list at end of file).
+- Teardown: fixture-name-pattern database and role queries returned 0 rows (Step 8 'final teardown' block); scratch trees _scratch_tg2, _scratch_tg2b, _scratch_tg2c, _s_fin deleted at close (the _scratch_tg2c mass-unlink needed find -delete because rm storms choke this FS layer); helper scripts proof2.sh / probe_sweepfail.sh removed; cluster PG DOWN per 'FINAL cluster status'.
+- Uncommitted, needing commit: tools/check.sh (warm-stage hunk, +9 lines) and tools/bootstrap-tdd-README.md (warm-up paragraph). The four follow-up fixes are already in 06eee04.
+
+### Gates 1-15 self-certification
+- PASS: 1 error handling (guard returns; failed sweep returns 1; warm stage propagates ensure rc); 2 flat logic (guard clauses, nesting <=3); 3 arity (all new functions <=1 arg); 4 errors checked at every pg-local/ensure call; 5 single source (SCRATCH_NAMESPACE token; inventory and unrecognised_files read the same fixtures directory); 6 testability (fixtures keep injecting pg-local via $TOOLS; guards pure); 7 bash style consistent with repo; 8 zero-day audit (no suppression added; the ENOSYS flood audited as an FS-layer teardown artefact and documented, not hidden); 12 idempotency (warm ensure is keepalive; reruns converge; genuine leftovers still fail).
+- PASS inherited: 13 unicode (ASCII fixture names, exact glob comparisons).
+- N/A with reason: 9 gate-SEC and 10 git provenance are critic/orchestrator lanes (builder ran read-only git only: git log -1 = 06eee04, git diff); 11 caching (none introduced; warm stage is startup keepalive, not a cache); 14 versioning (tools/ is not a published artefact; behaviour changes documented in README); 15 TypeScript (none touched by this unit).
+tools/check.sh exit 0 — stages: bash -n (tools + fixtures): 0|fixture inventory covers every file in fixtures/: 0|no foreign project names: 0|fixture scratch cluster (pg-local ensure): 0|fixture db_existence: 0|fixture node_fail_closed: 0|fixture precedence: 0|fixture ts_local_compiler: 0|no fixture scratch left behind: 0 | DONE: tools/check.sh exit 0
+== finish done 2026-12-01T09:38:27+00:00 ==
