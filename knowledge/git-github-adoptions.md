@@ -83,8 +83,12 @@ Multiple sessions work one tree. Rules of engagement:
   with a no-op tsc gate.)*
 - `UV_LINK_MODE=copy` in synced trees.
 - Post-cancel restore comes from `git HEAD`, never from ad-hoc fixes.
-- Frontend typecheck gate: `tsc -b`, never root `tsc --noEmit` (the root
-  tsconfig has `files: []` + project references — a no-op gate).
+- TypeScript compiler gate (gate 15, `knowledge/code-quality.md`): use the
+  repo-local compiler with `--project <config> --noEmit` for a single project,
+  or `tsc -b --force` for a reference graph; include independent test/tooling
+  configs. Never accept plain root `tsc --noEmit` on a solution config with
+  `files: []` and `references` as coverage: it can check zero child sources.
+  Require zero compiler errors and record the command/configs/exit status.
 
 ## 6. Doctrine Repos & Sync Flow
 

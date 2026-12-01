@@ -1,6 +1,6 @@
 # Design Resources Library (verified 27 Sept 2026)
 
-> Project-agnostic library of 29 design-resource sites, live-checked for the ai-design-workflow.
+> Project-agnostic library of 30 design-resource sites, live-checked for the ai-design-workflow.
 > Status legend: LIVE / MOVED (to where) / DEAD / UNVERIFIED.
 > Phase tags: PHASE-1 (research/wireframe), PHASE-2 (direction briefs), PHASE-3 (Stitch + DESIGN.md), PHASE-4 (code: React+TS web / Android Compose), QA (critic checks).
 
@@ -37,6 +37,7 @@
 | 27 | Gradient Buttons | https://gradientbuttons.colorion.co | LIVE | P4 | free CSS snippets |
 | 28 | Kitbitz | https://kitbitz.art | LIVE | P4 P1 | 2,000+ free illustrations (SVG/PNG/Figma) |
 | 29 | 3D Icons | https://3dicons.co | LIVE | P4 P1 | 1,440+ free 3D icons, no attribution |
+| 30 | Tailark Blocks | https://tailark.com / github.com/tailark/blocks | LIVE | P4 P1 P2 P3 | MIT (open source) — 415+ shadcn blocks |
 
 Legend: P1=PHASE-1, P2=PHASE-2, P3=PHASE-3, P4=PHASE-4 (web), P4m=PHASE-4 mobile, QA=critic checks.
 
@@ -268,7 +269,15 @@ Legend: P1=PHASE-1, P2=PHASE-2, P3=PHASE-3, P4=PHASE-4 (web), P4m=PHASE-4 mobile
 - Phases: PHASE-4, PHASE-1
 - Fit: 3D icon assets for app icons, empty states, marketing (web SVG/PNG; Compose PNG import).
 
-## Adoption notes — top 10 ranked by immediate value (React+TS web + Compose mobile)
+### 30 Tailark Blocks (tailark.com / github.com/tailark/blocks)
+- Canonical: https://github.com/tailark/blocks (registry) + https://tailark.com (preview) + https://tailark.com/pages/dusk/dusk/landing/one (Dusk kit reference page)
+- Status: LIVE (curl 200 on tailark.com; GitHub repo 200; registry.json returns 476 items on BOTH Base UI and Radix UI bases)
+- Description: Open-source shadcn/ui registry shipping 415+ ready-made blocks across full landing-page sections — hero (20), secondary hero (20), features (21), bento (14), testimonials (8), pricing (5), FAQ (5), footer (5), contact (10), stats (8), team (16), blog (7), how-it-works (7), integrations (9), plus login/signup, calendars, kanban, AI/agent surfaces, documents, and 4 motion-primitives (animated group, infinite slider, progressive blur, text effects). Also ships core UI primitives and brand logo SVGs. Two bases: Base UI (default, served at /r) and Radix UI (served at /r/radix). Install via `npx shadcn@latest add @tailark-oss/<name>` after adding the `@tailark-oss` registry namespace to components.json.
+- License/cost: MIT (open source).
+- Phases: PHASE-4 (code), PHASE-1 (full-page reference), PHASE-2 (Dusk kit as a dark-editorial direction brief), PHASE-3 (section composition reference).
+- Fit: drop-in full-page sections for React+TS/shadcn web — the page-level counterpart to shadcn/ui primitives; complements Aceternity UI (motion-rich micro-components) and Motion Primitives. Dusk kit = dark editorial landing direction. Web-only: Compose mobile needs manual port.
+
+## Adoption notes — top 11 ranked by immediate value (React+TS web + Compose mobile)
 
 1. **shadcn/ui (#19)** — the anchor. How we use it: Phase 4 web component base; its token model (colors/radii/typography CSS vars) is the direct template for our Tailwind-adjacent tokens; Compose apps mirror its token scale into material3. Critic references its a11y defaults in QA.
 2. **DesignMD (#11)** — Phase 3 fuel. How we use it: pick a community DESIGN.md (or adapt one) as the design-system contract before Stitch generation; it's the exact artifact format our ai-design-workflow Phase 3 consumes.
@@ -280,8 +289,9 @@ Legend: P1=PHASE-1, P2=PHASE-2, P3=PHASE-3, P4=PHASE-4 (web), P4m=PHASE-4 mobile
 8. **Kage (#03)** — Phase 2 → Phase 4 bridge. How we use it: find a real-product UI we like, generate a build prompt, feed that prompt to our Phase 4 sub-agent as a spec supplement.
 9. **VibePrompt (#12)** — Phase 3/4. How we use it: per-section (hero/pricing/FAQ/dashboard) UI prompts + ready Tailwind snippets; fast section scaffolding when a DESIGN.md exists.
 10. **Component Gallery (#06)** — QA vocabulary. How we use it: critic reference for component-level critiques (buttons, cards, forms); quick pattern lookup before writing a Phase 4 unit.
+11. **Tailark Blocks (#30)** — Phase 4 page-level accelerator. How we use it: install full landing-page sections (hero/pricing/FAQ/testimonials/footer) via `npx shadcn@latest add @tailark-oss/<name>` instead of hand-rolling; Dusk kit = dark editorial direction reference for Phase 2 briefs; section composition reference for Phase 3. Web-only (manual port to Compose).
 
-Runners-up: CTA Gallery (#09, conversion-surface reference + QA), Gradient Buttons (#27, pairs with CTA work), Text Effects (#25, hero headings), MicroKit (#23, zero-dep microinteractions), 3D Icons (#29) + Kitbitz (#28, asset sources for empty states/onboarding), Anime.js (#18, general JS animation fallback), Minimal Gallery (#02) + Scrolltide (#01, inspiration/prompt mining), AppShot (#05, mobile-only), MapCN (#22, maps-only), UIAble (#21), Magic UI (#16, unverified), Uiverse (#20, unverified), 404s (#10, error pages), Footer (#08, footers).
+Runners-up: Tailark Blocks (#30, promoted to #11 above — page-level accelerator), CTA Gallery (#09, conversion-surface reference + QA), Gradient Buttons (#27, pairs with CTA work), Text Effects (#25, hero headings), MicroKit (#23, zero-dep microinteractions), 3D Icons (#29) + Kitbitz (#28, asset sources for empty states/onboarding), Anime.js (#18, general JS animation fallback), Minimal Gallery (#02) + Scrolltide (#01, inspiration/prompt mining), AppShot (#05, mobile-only), MapCN (#22, maps-only), UIAble (#21), Magic UI (#16, unverified), Uiverse (#20, unverified), 404s (#10, error pages), Footer (#08, footers).
 
 Integration tips:
 - The .gallery/.design family (06-10) blocks datacenter fetchers (Cloudflare 1015) but is verified alive via browser-UA curl; a sub-agent fetching them must use curl with a browser UA or the on-device browser.
@@ -290,12 +300,12 @@ Integration tips:
 
 ## Result
 
-- Checked: 29 of 29.
-- LIVE: 27 (scrolltide, minimal.gallery, kage.design, styles.refero.design, appshot.gallery, component.gallery, navbar.gallery, footer.design, cta.gallery, 404s.design, designmd.ai, vibeprompts.dev, 21st.dev, kinetics.colorion.co, ui.aceternity.com, motion-primitives.com, animejs.com, ui.shadcn.com, uiable.com, mapcn.dev, microkit.co, glass.samasante.com, text-effects.colorion.co, circleloaders.dominikakissi.com, gradientbuttons.colorion.co, kitbitz.art, 3dicons.co).
+- Checked: 30 of 30.
+- LIVE: 28 (scrolltide, minimal.gallery, kage.design, styles.refero.design, appshot.gallery, component.gallery, navbar.gallery, footer.design, cta.gallery, 404s.design, designmd.ai, vibeprompts.dev, 21st.dev, kinetics.colorion.co, ui.aceternity.com, motion-primitives.com, animejs.com, ui.shadcn.com, uiable.com, mapcn.dev, microkit.co, glass.samasante.com, text-effects.colorion.co, circleloaders.dominikakissi.com, gradientbuttons.colorion.co, kitbitz.art, 3dicons.co, tailark.com).
 - DEAD: 0.
 - UNVERIFIED: 2 (magicui.design — Cloudflare 403 + connection timeout ×2; uiverse.io — Cloudflare 403 WAF challenge).
 - MOVED: 0 (several apex domains redirect to www: scrolltide, appshot, mapcn, navbar, footer, cta, 404s — canonical URLs use the www form; not counted as moved).
-- Top 5 recommendations: shadcn/ui, DesignMD, Refero Styles, Aceternity UI, Motion Primitives (full top-10 with "how we use it" in Adoption notes above).
+- Top 5 recommendations: shadcn/ui, DesignMD, Refero Styles, Aceternity UI, Motion Primitives (full top-11 with "how we use it" in Adoption notes above).
 
 ## Addendum (27 Sept 2026): designmd CLI integration
 - `designmd` npm CLI installed globally in the workspace rootfs; DESIGNMD_API_KEY persisted in ~/.bashrc.
