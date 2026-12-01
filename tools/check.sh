@@ -64,15 +64,25 @@ no_foreign_names() {  # nothing this tool ships may bake in another project's da
   return $rc
 }
 
-no_scratch_leftovers() {  # fixtures own their scratch trees and must remove them, parents included
-  local leftovers
-  leftovers="$(ls -d "$(dirname "$SCRATCH_ROOT")"/${SCRATCH_NAMESPACE} 2>/dev/null)"
-  if [ -n "$leftovers" ]; then
+refuse_fixture() {  # one arg: fixture path already named by fixture_shape_ok. A refused fixture fails its stage.
+  echo "  REFUSED: $1 is not executed (see the shape refusal above) - a fixture the gate cannot run is a failed stage, never a silent green one"
+  return 1
+}
+
+no_scratch_leftovers() {  # fixtures own their scratch trees and must remove them, parents included.
+  # Two scans, both derived from the ONE declared root (TOOLS-GATE3 finding 1): the contents of the
+  # declared scratch root, and every ${SCRATCH_NAMESPACE} sibling in the scratch parent. Because
+  # scratch_root_ok no longer allows a fixture to re-root elsewhere, debris cannot hide from this stage.
+  local inside siblings
+  inside="$(ls -A "$SCRATCH_ROOT" 2>/dev/null)"
+  siblings="$(ls -d "$SCRATCH_PARENT_DIR"/${SCRATCH_NAMESPACE} 2>/dev/null)"
+  if [ -n "$inside" ] || [ -n "$siblings" ]; then
     echo "  LEFTOVER scratch trees (a fixture failed to remove its own directory):"
-    printf '    %s\n' $leftovers
+    if [ -n "$inside" ]; then printf '    inside %s: %s\n' "$SCRATCH_ROOT" "$inside"; fi
+    if [ -n "$siblings" ]; then printf '    %s\n' "$siblings"; fi
     return 1
   fi
-  echo "  clean: no scratch tree left under $(dirname "$SCRATCH_ROOT")/${SCRATCH_NAMESPACE}"
+  echo "  clean: nothing left inside $SCRATCH_ROOT and no ${SCRATCH_NAMESPACE} tree in $SCRATCH_PARENT_DIR"
   echo "    (expected root $SCRATCH_ROOT plus one parent per fixture: $FIXTURE_NAMES)"
   return 0
 }
@@ -81,11 +91,22 @@ run_fixtures() {  # run every fixture, driven by the ONE inventory in fixtures/f
   # derived from the fixtures directory itself (CRITIC-BOOTSTRAP-R5 finding 1: the four run_stage lines
   # that used to live here were a second copy, and a fixture added to the directory would be listed by
   # the leftover stage yet never executed). Adding a fixture file now registers it automatically.
-  local name executed=0
+  local name executed=0 expected
   for name in $FIXTURE_NAMES; do
-    run_stage "fixture $name" bash "fixtures/$name.sh"
+    # Shape before execution (TOOLS-GATE3 findings 4-5): an empty, non-regular, non-executable or
+    # symlinked fixture is a NAMED failure and its code is never executed.
+    if fixture_shape_ok "fixtures/$name.sh"; then
+      run_stage "fixture $name" bash "fixtures/$name.sh"
+    else
+      run_stage "fixture $name" refuse_fixture "fixtures/$name.sh"
+    fi
     executed=$((executed + 1))
   done
+  expected="$(printf '%s\n' $FIXTURE_NAMES | grep -c .)"
+  if [ "$executed" -ne "$expected" ]; then
+    echo "  FAIL fixture coverage: the declared inventory has $expected entries but $executed were reached"
+    status=1
+  fi
   if [ "$executed" -eq 0 ]; then
     echo "  FAIL no fixtures found in fixtures/ - the derived inventory is empty"
     status=1
@@ -96,25 +117,58 @@ run_fixtures() {  # run every fixture, driven by the ONE inventory in fixtures/f
 inventory_covers_fixtures() {  # nothing under fixtures/ may sit unrecognised (TOOLS-GATE2 finding 1):
   # every file there is either a fixture that runs, the library, or named here as deliberately not run.
   local bad rc=0
+  echo "  the ONE declaration, read by both this coverage stage and the fixture runner:"
+  echo "    FIXTURE_HELPERS (sourced, never run) = $FIXTURE_HELPERS"
+  echo "    derived inventory (executed)         = $FIXTURE_NAMES"
   bad="$(unrecognised_files)" || rc=1
   if [ -n "$bad" ]; then
     echo "  FAIL unrecognised files under fixtures/ - named here, deliberately NOT run:"
     while IFS= read -r line; do [ -n "$line" ] && echo "    $line"; done <<< "$bad"
     rc=1
   else
-    echo "  every file under fixtures/ is the library or a top-level *.sh fixture"
+    echo "  every file under fixtures/ is a declared helper or a top-level *.sh fixture, and every fixture was reached"
   fi
   return $rc
 }
 
 run_stage "bash -n (tools + fixtures)" syntax_all
 run_stage "fixture inventory covers every file in fixtures/" inventory_covers_fixtures
-warm_scratch_cluster() {  # one warm-up of the shared scratch cluster before any fixture scaffolds (TOOLS-GATE2 flake capture)
-  local out rc
-  out="$(bash pg-local.sh ensure 2>&1)"; rc=$?
-  printf '%s\n' "$out" | sed 's/^/  /'
-  if [ "$rc" -ne 0 ]; then echo "  FAIL scratch cluster could not be started"; fi
-  return "$rc"
+# Bounded readiness retry (TOOLS-GATE3 finding 2, CRITIC-TOOLS-GATE2 row 15). pg-local.sh's own `ensure`
+# starts the postmaster and then waits a FIXED sleep 4 before ONE port_alive probe, so on a genuinely cold
+# cluster the port can answer too late and ensure exits 1 printing "PG FAILED". This unit may not edit
+# pg-local.sh, so the gate retries the documented keepalive entry point a FIXED number of times with a
+# stated per-attempt timeout, then confirms readiness with `status` rather than trusting ensure's message.
+# Nothing here is unbounded, and a cluster that still cannot come up stays a NAMED failure of this stage.
+WARM_MAX_ATTEMPTS=4
+WARM_TIMEOUT_S=90
+WARM_RETRY_SLEEP_S=10
+
+warm_scratch_attempt() {  # one arg: attempt number. ensure, then confirm readiness with pg-local status.
+  local attempt="$1" out rc status_out
+  echo "  attempt $attempt/$WARM_MAX_ATTEMPTS: timeout ${WARM_TIMEOUT_S}s bash pg-local.sh ensure"
+  out="$(timeout "$WARM_TIMEOUT_S" bash pg-local.sh ensure 2>&1)"; rc=$?
+  printf '%s\n' "$out" | sed 's/^/    /'
+  if [ "$rc" -ne 0 ]; then echo "    ensure rc=$rc"; return 1; fi
+  status_out="$(timeout "$WARM_TIMEOUT_S" bash pg-local.sh status 2>&1)"; rc=$?
+  printf '%s\n' "$status_out" | sed 's/^/    /'
+  case "$status_out" in
+    *"PG UP"*) echo "    confirmed UP via pg-local.sh status"; return 0 ;;
+    *) echo "    readiness NOT confirmed (status rc=$rc)"; return 1 ;;
+  esac
+}
+
+warm_scratch_cluster() {  # bounded retry: fixed attempts, stated timeouts, fixed sleep - never an unbounded wait
+  local attempt
+  for attempt in $(seq 1 "$WARM_MAX_ATTEMPTS"); do
+    if warm_scratch_attempt "$attempt"; then return 0; fi
+    if [ "$attempt" -lt "$WARM_MAX_ATTEMPTS" ]; then
+      echo "  retry in ${WARM_RETRY_SLEEP_S}s (cold-start readiness race)"
+      sleep "$WARM_RETRY_SLEEP_S"
+    fi
+  done
+  echo "  FAIL scratch cluster could not be started after $WARM_MAX_ATTEMPTS bounded attempts of ${WARM_TIMEOUT_S}s each"
+  echo "  FAIL this stage stays red: a scratch cluster that cannot come up must be a named failure, never a silent skip"
+  return 1
 }
 
 run_stage "no foreign project names" no_foreign_names

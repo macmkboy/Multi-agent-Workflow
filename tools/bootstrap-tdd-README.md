@@ -289,3 +289,34 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
 - Warm-up stage: `tools/check.sh` runs `pg-local.sh ensure` once (idempotent) before any fixture
   scaffolds, closing the cold-start race that made the first gate run after a cluster stop red
   (TOOLS-GATE2 flake capture).
+
+## TOOLS-GATE3 guard rails (CRITIC-TOOLS-GATE2 notes closed)
+
+- Cold-start readiness is a named, bounded stage, not a silent one. `warm_scratch_cluster` now runs
+  `pg-local.sh ensure` up to `WARM_MAX_ATTEMPTS=4` times, each under `timeout 90s`, with a fixed
+  `WARM_RETRY_SLEEP_S=10` between attempts, and confirms readiness with `pg-local.sh status` instead of
+  trusting ensure's own message. No attempt is unbounded and a cluster that still cannot come up stays
+  a red stage. Honest caveat: this does NOT fix pg-local.sh itself, which is outside this unit's file
+  set - its `ensure` still waits a fixed `sleep 4` and then makes ONE `port_alive` probe, so a slow
+  cluster can still print "PG FAILED" on the first attempt. The gate-level retry is the safety net; the
+  root cause belongs in a follow-up that makes pg-local.sh poll readiness with a bounded timeout. Three
+  genuinely cold boots (cluster fully stopped between each) all exited 0 on attempt 1 in this run.
+- Scratch root is now an exact path, not a basename pattern. `scratch_root_ok` accepts a root only if it
+  is the declared root or a descendant of it, sits directly inside `SCRATCH_PARENT_DIR` (which is derived
+  from the default root, so an override cannot move it), and still matches the `_scratch_boot*` namespace.
+  A fixture that re-roots its scratch into another directory - even one whose basename still matches the
+  namespace - is refused before anything is created, so its debris can no longer hide from the leftover
+  stage. `no_scratch_leftovers` now scans both the declared root's contents and every namespace sibling.
+- One declaration for helpers. `FIXTURE_HELPERS` (in `tools/fixtures/fixture_lib.sh`) is the single place
+  that names files under `fixtures/` that are sourced, never run; both the inventory stage and the fixture
+  runner read it. A README or shared helper placed in `fixtures/` is legitimate once declared there, an
+  undeclared stray file is still named and fails, and an executable declared helper is called out as a
+  fixture hiding behind the declaration (a helper is sourced, never run, so it must not carry an
+  executable bit). The library itself (`fixture_lib.sh`) is the one declared exception.
+- A fixture must be able to assert something. An empty or whitespace-only fixture, a non-executable
+  `*.sh`, and a symlinked fixture are each a named failure of their stage and are never executed. A
+  symlinked fixture is refused rather than resolved-and-reported: the gate's contract is that every line
+  it runs lives in the tree it governs, and resolving a symlink to a target outside `fixtures/` would let a
+  fixture silently execute code the gate never listed, reviewed or cleaned up; refusing keeps the leftover
+  and ownership model sound. The alternative (resolve and report) was rejected because it still runs
+  out-of-tree code.

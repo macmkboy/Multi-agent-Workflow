@@ -59,7 +59,10 @@ poison_env() {  # make every outbound path a gate could take unreachable; loopba
 # is left empty. There is no shared fixed parent that a run recreates and nobody deletes; tools/check.sh
 # has a final stage (no_scratch_leftovers) that fails the gate if any of them survives the run. Override
 # the root with BOOT_TDD_SCRATCH_ROOT; nothing here writes outside it.
-SCRATCH_ROOT="${BOOT_TDD_SCRATCH_ROOT:-/workspace/_scratch_boot_tdd}"
+SCRATCH_ROOT_DEFAULT='/workspace/_scratch_boot_tdd'
+# SCRATCH_PARENT_DIR is derived from the DEFAULT root, never from an override, so no fixture - and no
+# environment variable - can move the directory the leftover stage in tools/check.sh scans.
+SCRATCH_PARENT_DIR="$(dirname "$SCRATCH_ROOT_DEFAULT")"
 
 # Declared scratch namespace (TOOLS-GATE2, CRITIC-TOOLS-GATE1 findings 2-3): every scratch parent a
 # fixture may create - and therefore every directory the sweep in scratch_make may touch - must live
@@ -67,6 +70,12 @@ SCRATCH_ROOT="${BOOT_TDD_SCRATCH_ROOT:-/workspace/_scratch_boot_tdd}"
 # a fixture that overrides its own root can neither hide debris from the leftover stage nor expose
 # foreign directories to the sweep.
 SCRATCH_NAMESPACE='_scratch_boot*'
+# The scratch root for the whole run: the caller's declaration if there is one, else the default. It is
+# exported so every fixture process inherits exactly the root the gate scans; a fixture that re-exports a
+# different root is refused by scratch_root_ok rather than followed (TOOLS-GATE3 finding 1).
+SCRATCH_ROOT_DECLARED="${BOOT_TDD_SCRATCH_ROOT:-$SCRATCH_ROOT_DEFAULT}"
+export BOOT_TDD_SCRATCH_ROOT="$SCRATCH_ROOT_DECLARED"
+SCRATCH_ROOT="$SCRATCH_ROOT_DECLARED"
 
 fixture_name_ok() {  # one arg: candidate fixture name. Refuses empty names and anything outside [A-Za-z0-9_-].
   case "$1" in
@@ -75,8 +84,24 @@ fixture_name_ok() {  # one arg: candidate fixture name. Refuses empty names and 
   esac
 }
 
-scratch_root_ok() {  # one arg: scratch root. Refuses roots outside the declared namespace.
-  case "$(basename "$1")" in
+# Exact-path containment, not a basename pattern (TOOLS-GATE3 finding 1, CRITIC-TOOLS-GATE2 finding 1):
+# validating only basename "$root" let a fixture re-root its scratch into ANY other directory whose name
+# still matched the namespace (e.g. /tmp/anything/_scratch_boot_p), sweep inside it, and leave debris that
+# the leftover stage - which globs only the gate's own scratch parent - could never see. A root is now
+# accepted only if it is the declared root or a descendant of it, sits directly inside SCRATCH_PARENT_DIR,
+# and still matches the namespace so the leftover glob can find it. Re-rooting is refused.
+scratch_root_ok() {  # one arg: scratch root.
+  local root="$1"
+  case "$root" in
+    "$SCRATCH_ROOT_DECLARED"|"$SCRATCH_ROOT_DECLARED"/*) : ;;
+    *) return 1 ;;
+  esac
+  case "$root" in
+    "$SCRATCH_PARENT_DIR"/*/*) return 1 ;;
+    "$SCRATCH_PARENT_DIR"/*) : ;;
+    *) return 1 ;;
+  esac
+  case "$(basename "$root")" in
     ${SCRATCH_NAMESPACE}) return 0 ;;  # unquoted on purpose: the namespace value is a glob pattern
     *) return 1 ;;
   esac
@@ -90,31 +115,75 @@ fixtures_dir() {  # no args. Absolute directory holding this library.
   cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd
 }
 
+# The ONE place that names what lives under fixtures/ without being a runnable fixture (TOOLS-GATE3
+# finding 3). Both the inventory (fixture_names) and the coverage stage (unrecognised_files) read this
+# list - there is no second copy. FIXTURE_LIB is the exception to the helper rule: it is the library
+# that declares the system.
+FIXTURE_LIB='fixture_lib.sh'
+FIXTURE_HELPERS="$FIXTURE_LIB"
+
+helper_declared() {  # one arg: path relative to fixtures/. 0 if that path is declared as a helper.
+  local rel="$1" h
+  for h in $FIXTURE_HELPERS; do
+    if [ "$rel" = "$h" ]; then return 0; fi
+  done
+  return 1
+}
+
 fixture_names() {  # no args. Fixture names = fixtures/*.sh minus this library, sorted.
   local d f
   d="$(fixtures_dir)" || { echo "  FAIL cannot locate the fixtures directory" >&2; return 1; }
   for f in "$d"/*.sh; do
     [ -f "$f" ] || continue
-    [ "$(basename "$f")" = "fixture_lib.sh" ] && continue
+    helper_declared "$(basename "$f")" && continue
+    # -e not -f: a broken symlink must reach the inventory so fixture_shape_ok can name it (TOOLS-GATE3 finding 4).
+    [ -e "$f" ] || continue
     basename "$f" .sh
   done
 }
 
 FIXTURE_NAMES="$(fixture_names)"
 
-unrecognised_files() {  # no args. Files under fixtures/ the derived *.sh inventory cannot run (finding 1):
-  # a fixture-shaped file must either be in the inventory or be named by the caller as deliberately not run.
-  local d f rel
+unrecognised_files() {  # no args. Files under fixtures/ that neither run as a fixture nor are declared helpers.
+  local d f rel h out=0 subdir
   d="$(fixtures_dir)" || { echo "cannot locate the fixtures directory" >&2; return 1; }
+  for h in $FIXTURE_HELPERS; do
+    if [ ! -f "$d/$h" ]; then echo "declared helper does not exist: $h"; out=1; fi
+  done
   while IFS= read -r f; do
     rel="${f#"$d"/}"
-    case "$rel" in
-      fixture_lib.sh) continue ;;
-      */*) echo "fixture in a subdirectory (the *.sh inventory is not recursive) - found, NOT run: $rel" ;;
-      *.sh) continue ;;
-      *) echo "fixture-shaped file with the wrong extension - found, NOT run: $rel" ;;
-    esac
+    case "$rel" in */*) subdir=1 ;; *) subdir=0 ;; esac
+    if helper_declared "$rel"; then
+      if [ "$rel" != "$FIXTURE_LIB" ] && [ -x "$f" ]; then
+        echo "declared helper $rel is executable - a helper is sourced, never run: this is a fixture hiding behind the helper declaration"
+        out=1
+      fi
+      continue
+    fi
+    if [ "$subdir" -eq 0 ] && [ "${rel##*.}" = "sh" ]; then continue; fi  # top-level *.sh: in the inventory, and it runs
+    if [ "$subdir" -eq 1 ]; then
+      echo "file in a fixtures/ subdirectory (the inventory is not recursive) - found, NOT run, not declared a helper: $rel"
+    else
+      echo "file in fixtures/ that is neither a top-level *.sh fixture nor a declared helper - found, NOT run: $rel"
+    fi
+    out=1
   done < <(find "$d" -mindepth 1 ! -type d | sort)
+  if [ "$out" -ne 0 ]; then return 1; fi
+  return 0
+}
+
+fixture_shape_ok() {  # one arg: fixture path. Named failure for a fixture that asserts nothing or is not the file the gate governs.
+  local p="$1" size
+  if [ -L "$p" ]; then
+    echo "REFUSED: $p is a symlink to $(readlink "$p" 2>/dev/null) - the gate runs only code that lives in fixtures/; a symlinked fixture would execute code from outside the tree it claims to govern"
+    return 1
+  fi
+  if [ ! -f "$p" ]; then echo "REFUSED: $p is not a regular file"; return 1; fi
+  if [ ! -x "$p" ]; then echo "REFUSED: $p is not executable - a fixture the gate cannot run must not pass as a green stage"; return 1; fi
+  size="$(wc -c < "$p" 2>/dev/null)"
+  if [ -z "$size" ] || [ "$size" -eq 0 ]; then echo "REFUSED: $p is empty - a fixture with no assertions must not pass as a green stage"; return 1; fi
+  if ! grep -q '[^[:space:]]' "$p"; then echo "REFUSED: $p holds only whitespace - a fixture with no assertions must not pass as a green stage"; return 1; fi
+  return 0
 }
 
 scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and SCRATCH_PARENT (its parent).
@@ -127,7 +196,7 @@ scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and 
     return 1
   fi
   if ! scratch_root_ok "$SCRATCH_ROOT"; then
-    echo "  FAIL $name: scratch root outside the declared ${SCRATCH_NAMESPACE} namespace: $SCRATCH_ROOT"
+    echo "  FAIL $name: scratch root $SCRATCH_ROOT is refused - it must be the declared root $SCRATCH_ROOT_DECLARED (or a descendant of it), directly inside $SCRATCH_PARENT_DIR, named ${SCRATCH_NAMESPACE}; re-rooting scratch into another directory is not allowed"
     return 1
   fi
   SCRATCH_PARENT="$SCRATCH_ROOT/$name"
