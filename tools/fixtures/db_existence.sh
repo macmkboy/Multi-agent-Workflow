@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Fixture 2 - the gate proves database EXISTENCE (not server liveness) with no network and no dependency
+# install: absent object -> NOT FOUND + exit 1, then provisioned -> EXISTS + exit 0. Repo, database and
+# role are throwaways created and dropped here; the scratch cluster is stopped again if this fixture
+# started it.
+set -uo pipefail
+TOOLS="$(cd "$(dirname "$0")/.." && pwd)"
+source "$TOOLS/fixtures/fixture_lib.sh"
+BOOT="$TOOLS/bootstrap-tdd.sh"
+PGL="$TOOLS/pg-local.sh"
+ADMIN_ROLE="${BOOTSTRAP_PG_ADMIN_ROLE:-pgtest}"
+REPO_NAME="dbgate_fix3"
+DB="${REPO_NAME}_test"
+ROLE="$REPO_NAME"
+HOST=""
+PORT=""
+STOP_CLUSTER=0
+
+mkdir -p /workspace/_scratch_boot_fix3
+TMP="$(mktemp -d /workspace/_scratch_boot_fix3/db_existence.XXXXXX)" || exit 1
+
+pg_ready() {
+  pg_isready -q -h "${HOST:-127.0.0.1}" -p "${PORT:-5433}" -U "$ADMIN_ROLE" -d postgres >/dev/null 2>&1
+}
+
+admin_sql() {  # one arg: SQL statement list safe to run in one implicit transaction
+  psql -h "${HOST:-127.0.0.1}" -p "${PORT:-5433}" -U "$ADMIN_ROLE" -d postgres -q -c "$1"
+}
+
+provision_scratch() {  # CREATE DATABASE cannot run inside a multi-statement transaction: two -c flags
+  psql -h "${HOST:-127.0.0.1}" -p "${PORT:-5433}" -U "$ADMIN_ROLE" -d postgres -q \
+    -c "CREATE ROLE $ROLE LOGIN;" -c "CREATE DATABASE $DB OWNER $ROLE;"
+}
+
+show_gate() {  # one arg: captured gate output; echoes the lines that carry the verdict
+  grep -E 'test DB:|DSN resolved|pytest|ruff|tsc|DONE' "$1" | sed 's/^/    gate| /'
+}
+
+cleanup() {
+  if pg_ready; then
+    admin_sql "DROP DATABASE IF EXISTS $DB;" > /dev/null 2>&1
+    admin_sql "DROP ROLE IF EXISTS $ROLE;" > /dev/null 2>&1
+  fi
+  if [ "$STOP_CLUSTER" -eq 1 ]; then bash "$PGL" stop > /dev/null 2>&1; fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+read_scratch_endpoint() {  # host and port come from pg-local.sh, never hard-coded here
+  local dsn endpoint rest
+  dsn="$(bash "$PGL" dsn 2>/dev/null | head -n 1)"
+  endpoint="${dsn#*://}"
+  endpoint="${endpoint##*@}"
+  HOST="${endpoint%%:*}"
+  rest="${endpoint#*:}"
+  PORT="${rest%%/*}"
+  case "$HOST" in 127.0.0.1|localhost|::1) ;; *) echo "  FAIL pg-local.sh reported a non-loopback host ($HOST)"; return 1 ;; esac
+  case "$PORT" in ''|*[!0-9]*) PORT="5433" ;; esac
+  return 0
+}
+
+start_cluster() {  # bring the scratch cluster up inside this invocation and wait for it
+  bash "$PGL" ensure > "$TMP/pg-ensure.log" 2>&1
+  local i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do pg_ready && return 0; sleep 1; done
+  # This harness SIGKILLs detached postmasters and leaves the file-backed SysV shim behind, so
+  # pg-local.sh's background start can die mid-recovery. Recovery: clear stale segments, then hold the
+  # postmaster as a child of this invocation, which lives exactly as long as the fixture does.
+  pkill -9 -f "postgres -D /workspace/.local/pgdata" > /dev/null 2>&1
+  sleep 2
+  rm -f /tmp/sysvshm/* > /dev/null 2>&1
+  bash "$PGL" run > "$TMP/pg-run.log" 2>&1 &
+  STOP_CLUSTER=1
+  for i in $(seq 1 45); do pg_ready && return 0; sleep 1; done
+  return 1
+}
+
+read_scratch_endpoint || exit 1
+if ! start_cluster; then
+  echo "db_existence: NOT RUN - the scratch cluster could not be started (see pg-ensure.log / pg-run.log)"
+  exit 1
+fi
+
+REPO="$TMP/$REPO_NAME"
+mkdir -p "$REPO/tests"
+cat > "$REPO/pyproject.toml" <<'MANIFEST'
+[project]
+name = "dbgate-fix3"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["psycopg[binary]"]
+MANIFEST
+cat > "$REPO/tests/test_scratch_backend.py" <<'PYTEST'
+"""The gate must name a loopback scratch backend for the suite to run against."""
+
+from dsn_env import resolve_test_dsn
+
+
+def test_scratch_backend_is_loopback() -> None:
+    dsn, _note = resolve_test_dsn()
+    assert "127.0.0.1" in dsn
+PYTEST
+
+admin_sql "DROP DATABASE IF EXISTS $DB; DROP ROLE IF EXISTS $ROLE;" > /dev/null 2>&1
+bash "$BOOT" "$REPO" > "$TMP/scaffold.log" 2>&1; rc=$?
+expect_rc "scaffold succeeds" 0 "$rc"
+
+poison_env
+( cd "$REPO" && bash scripts/check.sh ) > "$TMP/run1.out" 2>&1; rc1=$?
+echo "  -- run 1: resolved database does not exist, network poisoned --"
+show_gate "$TMP/run1.out"
+expect_rc "absent database exits 1" 1 "$rc1"
+expect_line "DSN resolved with no driver install" "DSN resolved by" "$TMP/run1.out"
+expect_line "probe names the database and endpoint" "test DB: $DB NOT FOUND on $HOST:$PORT" "$TMP/run1.out"
+expect_line "provisioning command is printed" "CREATE DATABASE $DB OWNER $ROLE" "$TMP/run1.out"
+expect_line "admin role described as a role name, not a credential" "role name, never a credential" "$TMP/run1.out"
+expect_line "pytest is skipped rather than run blind" "pytest: SKIPPED" "$TMP/run1.out"
+reject_line "an absent database is never DONE" "DONE: check.sh exit 0" "$TMP/run1.out"
+
+provision_scratch > "$TMP/create.log" 2>&1; rc=$?
+expect_rc "provisioning the throwaway role and database succeeds" 0 "$rc"
+( cd "$REPO" && bash scripts/check.sh ) > "$TMP/run2.out" 2>&1; rc2=$?
+echo "  -- run 2: same poisoned network, database now exists --"
+show_gate "$TMP/run2.out"
+expect_line "probe reports the database EXISTS" "test DB: $DB EXISTS on $HOST:$PORT" "$TMP/run2.out"
+expect_line "the suite ran" "pytest" "$TMP/run2.out"
+expect_rc "existing database exits 0" 0 "$rc2"
+expect_line "the gate prints the DONE verdict" "DONE: check.sh exit 0" "$TMP/run2.out"
+
+fixture_report "db_existence"

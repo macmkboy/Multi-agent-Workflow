@@ -355,11 +355,49 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
   # -> scratch default) lives in tests/dsn_env.py and is shared with conftest. This
   # probe asks the module; it never re-parses a URL itself (drift is critic finding F-1).
   export PYTHONPATH="$PWD/tests${PYTHONPATH:+:$PYTHONPATH}"
-  local dsn_cmd
-  if command -v uv >/dev/null 2>&1; then dsn_cmd=(uv run python -m dsn_env); else dsn_cmd=(python3 -m dsn_env); fi
-  local dsn_line dsn_rc
-  dsn_line=$("${dsn_cmd[@]}" 2>&1)
-  dsn_rc=$?
+  # Resolution must not depend on installing anything (CRITIC-BOOTSTRAP-R3 finding 1).
+  # Plain `uv run` syncs the project's dependencies first: with an unfetchable wheel the
+  # step dies at "Failed to install: psycopg" before the module ever runs, so the
+  # advertised NOT FOUND / EXISTS existence probe becomes unreachable exactly when the
+  # network is down. uv is therefore asked to run WITHOUT a sync (uv run --no-sync: the
+  # project environment as it already is). If uv is absent, or that attempt fails, the
+  # same stdlib-only module runs under plain python3 - no driver, no install, no network
+  # - and the reason for the fallback is printed. Fail-closed is unchanged: if neither
+  # interpreter can name the backend the stage still reports UNRESOLVED with status 1,
+  # a refusal is still reported as a refusal, and no path reaches DONE with the database
+  # absent, unreachable, or unnamed.
+  local dsn_line="" dsn_rc=1 dsn_via="" dsn_fallback=""
+  if command -v uv >/dev/null 2>&1; then
+    dsn_line=$(uv run --no-sync python -m dsn_env 2>&1)
+    dsn_rc=$?
+    if [ "$dsn_rc" -eq 0 ] && [ -n "$dsn_line" ]; then
+      dsn_via="uv run --no-sync python -m dsn_env"
+    else
+      dsn_fallback="uv run --no-sync exit $dsn_rc: $(printf '%s\n' "$dsn_line" | head -n 1)"
+      dsn_line=""
+      dsn_rc=1
+    fi
+  fi
+  if [ -z "$dsn_line" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+      dsn_line=$(python3 tests/dsn_env.py 2>&1)
+      dsn_rc=$?
+      dsn_via="python3 tests/dsn_env.py (stdlib only: no driver, no install, no network)"
+    else
+      status=1
+      echo "test DB: UNRESOLVED (uv could not resolve it${dsn_fallback:+: $dsn_fallback} and python3 is not installed): the DSN rule never ran"
+      echo "pytest: SKIPPED (the test backend could not be named)"
+      return 0
+    fi
+  fi
+  if [ -n "$dsn_fallback" ]; then
+    echo "test DB: DSN resolved by $dsn_via | fallback because $dsn_fallback"
+  else
+    echo "test DB: DSN resolved by $dsn_via"
+  fi
+  # The module prints exactly one field line; uv progress noise would precede it, so the
+  # fields are parsed from the last line, never from the first.
+  dsn_line=$(printf '%s\n' "$dsn_line" | tail -n 1)
   # Fields use the 0x1f unit separator, not whitespace: bash collapses whitespace IFS
   # runs, so an empty socket-dir or note field would shift every column that follows
   # (the 0x1f lesson). Keep IFS=$'\x1f' here.
@@ -449,7 +487,7 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
   [ -n "${socket_dir:-}" ] && admin_conn="-h ${socket_dir}"
   echo "  provision it once, on the scratch cluster only (never a production one):"
   echo "    psql ${admin_conn} -U ${BOOTSTRAP_PG_ADMIN_ROLE:-pgtest} -d postgres -c 'CREATE ROLE $user LOGIN;' -c 'CREATE DATABASE $db OWNER $user;'"
-  echo "  (that admin role is this workspace scratch cluster's superuser; override with BOOTSTRAP_PG_ADMIN_ROLE)"
+  echo "  (${BOOTSTRAP_PG_ADMIN_ROLE:-pgtest} is the NAME of this cluster's local admin role: a role name, never a credential - the command above carries no password and no DSN. If this cluster's local admin role has a different name, set BOOTSTRAP_PG_ADMIN_ROLE=<that role name> and re-run; the gate neither stores nor asks for a secret.)"
   echo "pytest: SKIPPED (its scratch database $db does not exist; provisioning it is the fix, weakening this stage is not)"
 }
 

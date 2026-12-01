@@ -2,7 +2,7 @@
 
 `/workspace/multiagent/tools/bootstrap-tdd.sh` scaffolds the harness TDD done-gate
 (AGENTS.md "Definition of done") onto a repo. It is the reusable version of what the
-20261130-tdd-adoption pilot proved by hand on clinic-booking-py.
+20261130-tdd-adoption pilot proved by hand on the pilot repo.
 
 ## Usage
 
@@ -16,7 +16,7 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
   on any repo.
 - `--force`: replaces an existing target. Without it the tool reports
   `exists, skipping` and never clobbers (verified 2026-11-30 against
-  clinic-booking-py, which has all three files).
+  the pilot repo, which has all three files).
 - `--test-db NAME` / `--test-user NAME`: override the scratch database and Postgres role
   the generated `tests/dsn_env.py` points at (accepted as `--flag NAME` or `--flag=NAME`).
   Values must be Postgres identifiers (`[a-z_][a-z0-9_]*`, at most 63 characters); anything
@@ -80,14 +80,14 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
   (refused DSNs are redacted; the scratch DSN it embeds is credential-free).
 - Runs **no git commands** - commits/pushes stay orchestrator-only.
 - Installs no dependencies and invents no test commands beyond detected scripts.
-- Touches nothing else in the repo; existing gate-like scripts (e.g. equityscout's
+- Touches nothing else in the repo; existing gate-like scripts (e.g. the mixed-stack reference repo's
   pre-push-gates.sh) are listed and left untouched.
 - Does not wire conftest fixtures, seed data, or repo CI - see follow-ups below.
 
 ## Manual follow-ups the tool cannot automate
 
 1. **Pick the repo's real test command.** The skeleton uses `uv run pytest -q -x` /
-   `npm run test` as defaults. Repos like equityscout (backend/core/data split,
+   `npm run test` as defaults. Repos with a split like the mixed-stack reference (backend/core/data split,
    frontend `npm run qa`) need the stage commands edited to the real ones - edit the
    stages, never delete them. A detected node package that has no `test` script at all is
    red until one is wired (`node --test`, vitest, or the repo's own runner): that stage is a
@@ -126,7 +126,7 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
 5. **Which release-check phases apply.** `scripts/release-check.sh` is opt-in per repo
    (contract fuzzing when an OpenAPI contract exists; sampled mutation testing of
    pure functions) with dev-only deps and wall-clock budgets - the fast gate never
-   runs them. See clinic-booking-py/scripts/release-check.sh as the working model.
+   runs them. See the pilot repo scripts/release-check.sh as the working model.
 6. **Typecheck config.** Turn mypy on (`[tool.mypy]`) or add a `typecheck` npm script
    when the repo should be typed; the skeleton then runs those stages automatically. The
    fallback runs the **repo-local** `node_modules/.bin/tsc --project tsconfig.json` at each
@@ -138,12 +138,12 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
 
 ## Verified 2026-11-30 (builder run, outputs pasted in the run record)
 
-- Dry-run on `/workspace/equityscout`: mixed stack (python root `backend`, TS package
+- Dry-run on `a mixed-stack reference repo`: mixed stack (python root `backend`, TS package
   `frontend`, psycopg evidence) - would write 3 targets, existing scripts untouched.
-- Dry-run on `/workspace/clinic-booking-py`: all three targets `exists, skipping`.
+- Dry-run on `the pilot repo`: all three targets `exists, skipping`.
 - Real scaffold + generated gate run on a throwaway uv Python repo and on a
   Python+Postgres variant: lint/format/pytest stages green, mypy SKIPPED with reason,
-  `test DB: none` or `test DB: Postgres 127.0.0.1:5433 database clinic_test
+  `test DB: none` or `test DB: Postgres 127.0.0.1:5433 database <repo>_test
   (accepting connections)` - the pilot cluster's own name, before the derivation below -
   `DONE: check.sh exit 0`; production-DSN refusal exits the gate with the DSN redacted;
   re-run idempotent; `--force` replaces on demand.
@@ -179,7 +179,7 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX-STATUS.md`.
   `test DB: UNRESOLVED ... printed no field line` and still fails the gate, but is never
   mislabelled as a refusal.
 - Scratch trees `/workspace/_scratch_boot_fix` and `/workspace/_scratch_boot_ts` were deleted
-  after verification; `bash -n tools/bootstrap-tdd.sh` is clean and `grep -c clinic` over the
+  after verification; `bash -n tools/bootstrap-tdd.sh` is clean and `grep for foreign database names` over the
   tool returns 0.
 
 ## Verified 2026-12-01 (BOOT-FIX2 run 20261201-equityscout-tdd-replication)
@@ -214,3 +214,36 @@ scratch database and role created on 127.0.0.1:5433 dropped again).
   generated `TEST_DSN_DEFAULT` carried the flag names (`postgres://flaguser@127.0.0.1:5433/flagdb`)
   and whose gate probe reported `test DB: flagdb NOT FOUND on 127.0.0.1:5433` even with
   `BOOTSTRAP_TEST_DB=should_not_win` in the environment.
+
+## Updated 2026-12-01 (BOOT-FIX3 run 20261201-equityscout-tdd-replication)
+
+Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX3-STATUS.md`.
+
+1. **The test-DB probe no longer depends on a network install.** The generated gate resolves its
+   DSN with `uv run --no-sync python -m dsn_env`, i.e. uv without the project sync; if uv is absent
+   or that attempt fails it falls back to plain `python3 tests/dsn_env.py`, which imports stdlib
+   only and therefore names the target with no driver installed. The gate prints which interpreter
+   resolved the DSN and, when it fell back, the reason. Fail-closed states are unchanged: refusal
+   is still `DSN RULE REFUSED`, an unnameable backend is still `UNRESOLVED` with exit 1, an
+   unanswered server is still a named failure, an absent database is `NOT FOUND` plus the
+   provisioning command, and the suite runs only after `EXISTS`.
+2. **Provisioning hint wording.** The emitted command names
+   `${BOOTSTRAP_PG_ADMIN_ROLE:-pgtest}` explicitly as *this cluster's local admin role*: a role
+   name, never a credential - the printed command carries no password and no DSN. If your cluster's
+   local admin role has a different name, set `BOOTSTRAP_PG_ADMIN_ROLE=<that role name>` and re-run.
+3. **`tools/check.sh` is the done-gate for these tools.** Run `bash tools/check.sh` from
+   `multiagent/` after ANY change under `tools/`; it is what a critic re-runs. Stages, each printing
+   its own exit code: `bash -n` over every shell file in `tools/` and `tools/fixtures/`,
+   `no foreign project names`, then the four fixtures. Invariants: no Docker, no network, no git
+   writes. Last line is `DONE: tools/check.sh exit 0` or `NOT DONE: ...`.
+4. **Fixtures (`tools/fixtures/`), all re-runnable and self-cleaning:**
+   - `precedence.sh` - flag > env > derivation in all four combinations, and proof the winning
+     identity is what lands in the generated `tests/dsn_env.py`.
+   - `db_existence.sh` - absent object -> `NOT FOUND` + exit 1, then provisioned -> `EXISTS` + exit
+     0, both with the network poisoned and nothing installed.
+   - `node_fail_closed.sh` - node package with no test script exits 1; the same package wired to
+     `node --test` exits 0.
+   - `ts_local_compiler.sh` - no repo-local compiler is a named red stage with no registry fetch
+     under a poisoned `http_proxy`; with a repo-local compiler present the gate calls
+     `node_modules/.bin/tsc --project tsconfig.json --noEmit`.
+   - `fixture_lib.sh` - shared assertions and the poisoned-environment helper; sourced, never run.
