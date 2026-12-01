@@ -62,4 +62,7 @@ Rules:
 
 Keep secrets out of source control (env vars / OS credential store). Builders never
 `git commit`/`git push` — orchestrator-only commits with `[run <runid>]` markers,
-serialized single writer, verify-before-fix.
+serialized single writer, verify-before-fix. A commit message may only claim a phase the
+orchestrator personally ran green; an unverified builder claim is recorded as pending in
+the run's checkpoint file, never asserted as fact in history. Never rewrite published
+history, and never rewrite local history while a sub-agent is working in that checkout.
