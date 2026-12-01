@@ -46,22 +46,32 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
    (`knowledge/tdd-constitution.md`).
 3. **Writes scripts/check.sh**: the fast done-gate skeleton for the detected stack.
    Python: ruff check, ruff format --check, mypy only where `[tool.mypy]`/mypy.ini is
-   configured, then pytest. Node/TS packages: lint, format:check, tsc typecheck
-   (gate 15 - explicit `typecheck` script, else `npx tsc --project tsconfig.json
-   --noEmit --pretty false`), then the package's test script. Every stage echoes its
-   exit code; skips print `SKIPPED`/`N/A` with a reason; final line is
-   `DONE: check.sh exit 0` or `NOT DONE: check.sh exit 1`. No Docker, no network.
+   configured, then the two-step test-DB check (see 4), then pytest. Node/TS packages: lint,
+   format:check, tsc typecheck (gate 15 - an explicit `typecheck` script, else the **repo-local**
+   compiler `node_modules/.bin/tsc --project tsconfig.json --noEmit --pretty false`; never `npx`,
+   which would download a compiler in the middle of a hermetic gate), then the package's test
+   script. A detected node package with no `test` script is red - `NOT DONE: no test script
+   wired` - exactly as the python path treats "no tests collected" as red: an untested package is
+   never reported done. Every stage echoes its exit code; skips print `SKIPPED`/`N/A` with a
+   reason; final line is `DONE: check.sh exit 0` or `NOT DONE: check.sh exit 1`. No Docker, no
+   network.
 4. **Writes tests/dsn_env.py** (Python+Postgres repos only): the proven single-DSN
    test rule - `TEST_DATABASE_URL` (refused unless loopback or unix socket) ->
    ambient `DATABASE_URL` (accepted only if already loopback AND `*_test`) -> scratch
-   default from `pg-local.sh dsn` (`postgres://clinic@127.0.0.1:5433/clinic_test`,
+   default derived for this repo (`postgres://<repo>@127.0.0.1:5433/<repo>_test`,
    overridable via `TEST_DSN_DEFAULT`). Non-loopback is refused as production
    (structural test, not vendor-name matching - critic finding F-2), refused targets
    are printed with the password redacted, and the module/gate exchange uses
    UNIT-SEPARATOR (0x1f) fields so empty fields never shift columns (the 0x1f lesson;
    critic finding F-1 parity: the gate asks the module, it never re-parses a URL).
-   The gate names the DB backend it actually probed (`test DB: Postgres host:port
-   database name (accepting connections)` / `test DB: none`).
+   The gate names the backend it actually tested, in two steps: liveness via `pg_isready`
+   (`test DB: server host:port accepting connections (pg_isready rc=0; listening is not the same
+   as existing)`) and existence via `psql -qAt -c 'select 1'` against the resolved database
+   (`test DB: <db> EXISTS on <host:port> as role <user> (psql select 1 -> 1)`). A resolved but
+   absent database is its own red verdict - `test DB: <db> NOT FOUND on <host:port>` plus the
+   exact provisioning command (follow-up 4, step 3) - and pytest is skipped with that reason
+   instead of being run against a backend that does not exist. `test DB: none` when the repo has
+   no Postgres dependency.
 
 ## What it deliberately does NOT do
 
@@ -79,32 +89,52 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
 1. **Pick the repo's real test command.** The skeleton uses `uv run pytest -q -x` /
    `npm run test` as defaults. Repos like equityscout (backend/core/data split,
    frontend `npm run qa`) need the stage commands edited to the real ones - edit the
-   stages, never delete them.
+   stages, never delete them. A detected node package that has no `test` script at all is
+   red until one is wired (`node --test`, vitest, or the repo's own runner): that stage is a
+   gate, not a suggestion, and it is the unit's own test script that makes it green.
 2. **Dev-dependencies for the gate.** Add ruff / mypy / pytest (or eslint / prettier
    / typescript / vitest) to the repo's dev group so `uv run` / `npm` fallbacks are
    reproducible offline.
 3. **Wire conftest to the DSN rule.** `tests/dsn_env.py` is only half the rule:
    `tests/conftest.py` must call `resolve_test_dsn()` so suite and gate share one
    precedence. (The skeleton refuses outright if the module is missing.)
-4. **Provision the named scratch database, then seed it.** The scaffold names a database
-   that belongs to the repo (`<repo>_test`), while `pg-local.sh ensure` provisions only its
-   own default pair, so create the derived role and database once:
-   `runuser -u pgtest -- /usr/lib/postgresql/18/bin/psql -h 127.0.0.1 -p 5433 -d postgres -c
-   "CREATE ROLE <repo> LOGIN; CREATE DATABASE <repo>_test OWNER <repo>;"`. `pg_isready`
-   proves only that the server accepts connections - the gate prints "accepting
-   connections", never "the database exists". Disposable scratch schema per run
-   (`TRUNCATE ... RESTART IDENTITY`); start the cluster as a persistent background task:
-   `bash /workspace/multiagent/tools/pg-local.sh run`. On this proot workspace export
-   `UV_LINK_MODE=copy` before a uv stage: uv's default hardlink install fails there.
+4. **Provision the named scratch database, then seed it.** The scaffold names a database that
+   belongs to the repo (`<repo>_test` as role `<repo>`), while `pg-local.sh ensure` provisions only
+   its own default pair, so the operator creates the derived pair once. Numbered:
+
+   1. Start the scratch cluster as a persistent workspace background task (a detached start does
+      not survive this container): `bash /workspace/multiagent/tools/pg-local.sh run`
+   2. Confirm it answers: `bash /workspace/multiagent/tools/pg-local.sh status` ->
+      `PG UP 127.0.0.1:5433`
+   3. Create the repo's role and database with the exact command the gate prints when they are
+      missing (the admin role shown is this scratch cluster's own superuser, `pgtest`, created by
+      `pg-local.sh initdb -U pgtest` with trust auth on loopback; override the printed name with
+      `BOOTSTRAP_PG_ADMIN_ROLE`):
+      `psql -h 127.0.0.1 -p 5433 -U pgtest -d postgres -c 'CREATE ROLE <repo> LOGIN;' -c 'CREATE DATABASE <repo>_test OWNER <repo>;'`
+   4. Re-run `bash scripts/check.sh`: it now prints `test DB: <repo>_test EXISTS on
+      127.0.0.1:5433 as role <repo> (psql select 1 -> 1)` and runs the tests. Reset the schema per
+      run (`TRUNCATE ... RESTART IDENTITY`) and stop the cluster when the unit is done.
+
+   `pg_isready` alone is never proof: it answers `accepting connections` for a database that does
+   not exist (measured 2026-12-01 - `pg_isready -h 127.0.0.1 -p 5433 -U pgtest -d
+   definitely_absent_db` exits 0, while `psql -d definitely_absent_db -c 'select 1'` exits 2 with
+   `FATAL: database "definitely_absent_db" does not exist`). The gate therefore probes the resolved
+   database itself and refuses to run tests against one that is absent. Provisioning stays the
+   operator's step, never the scaffolder's - a tool that creates shared-cluster databases is its own
+   kind of incident. On this proot workspace export `UV_LINK_MODE=copy` before a uv stage: uv's
+   default hardlink install fails there.
 5. **Which release-check phases apply.** `scripts/release-check.sh` is opt-in per repo
    (contract fuzzing when an OpenAPI contract exists; sampled mutation testing of
    pure functions) with dev-only deps and wall-clock budgets - the fast gate never
    runs them. See clinic-booking-py/scripts/release-check.sh as the working model.
 6. **Typecheck config.** Turn mypy on (`[tool.mypy]`) or add a `typecheck` npm script
    when the repo should be typed; the skeleton then runs those stages automatically. The
-   fallback runs `npx tsc --project tsconfig.json` at each detected package root only, so a
-   repo with project references or several tsconfigs wires `tsc -b` into its own `typecheck`
-   script (gate 15 needs every affected project compiled, not just the root).
+   fallback runs the **repo-local** `node_modules/.bin/tsc --project tsconfig.json` at each
+   detected package root only - a package with no local typescript is a named red stage
+   (`tsc (<root>): NOT DONE: no repo-local TypeScript compiler`), never an `npx` download - so
+   typescript belongs in the package's dev dependencies, and a repo with project references or
+   several tsconfigs wires `tsc -b` into its own `typecheck` script (gate 15 needs every affected
+   project compiled, not just the root).
 
 ## Verified 2026-11-30 (builder run, outputs pasted in the run record)
 
@@ -151,3 +181,36 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX-STATUS.md`.
 - Scratch trees `/workspace/_scratch_boot_fix` and `/workspace/_scratch_boot_ts` were deleted
   after verification; `bash -n tools/bootstrap-tdd.sh` is clean and `grep -c clinic` over the
   tool returns 0.
+
+## Verified 2026-12-01 (BOOT-FIX2 run 20261201-equityscout-tdd-replication)
+
+Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX2-STATUS.md`. Four critic
+follow-ups closed on throwaway fixtures under `/workspace/_scratch_boot_fix2` (all deleted, and every
+scratch database and role created on 127.0.0.1:5433 dropped again).
+
+- **"DSN resolved" is no longer read as "database exists.** `pg_isready` was measured to answer
+  `accepting connections` (rc 0) for `definitely_absent_db`, while `psql -d definitely_absent_db
+  -c 'select 1'` exits 2 with `FATAL: database ... does not exist`. The generated gate now probes the
+  resolved database itself: a fixture whose derived pair was never created printed
+  `test DB: dbgate_demo_test NOT FOUND on 127.0.0.1:5433` (with the `(role ... does not exist ...)`
+  qualifier when the error named the role), quoted the psql error, printed the exact provisioning
+  command, skipped pytest with that reason and exited 1; running exactly that command made the next
+  run print `test DB: dbgate_demo_test EXISTS on 127.0.0.1:5433 as role dbgate_demo (psql select 1
+  -> 1)` and go on to `DONE: check.sh exit 0` with the fixture's 2 tests passing through the same
+  resolved target. A server that is down is still its own verdict (`UNREACHABLE` + `pg-local.sh run`).
+- **Node path fails closed.** A node repo with no `test` script now prints
+  `NOT DONE: no test script wired in ./package.json ...` and exits 1 (it used to print
+  `node tests (.): SKIPPED` then `DONE: check.sh exit 0`); the same fixture kind with
+  `node --test test/smoke.test.js` ran 1 passing test and exited 0.
+- **No implicit compiler download.** The fallback typecheck is `node_modules/.bin/tsc` only. A TS
+  fixture with no typescript printed `tsc (.): NOT DONE: no repo-local TypeScript compiler ...` and
+  exit 1 - identical under a poisoned `http_proxy`/`https_proxy` and `npm_config_offline=true`, so
+  nothing tried the registry; the only `npx` left in a generated check.sh is prose (comment plus that
+  message). With `typescript@7.0.2` installed locally the stage ran green, caught a deliberate
+  `src/index.ts(3,14): error TS2322` (exit 1), and went green again after the fix.
+- **Precedence fixture.** A dry-run fixture asserted flag > env > derivation in four cases
+  (both set -> `flagdb`/`flaguser` with source `--test-db flag`; env only -> `envdb`/`envuser`;
+  neither -> derived; mixed -> flag db with env role), all PASS, plus an end-to-end scaffold whose
+  generated `TEST_DSN_DEFAULT` carried the flag names (`postgres://flaguser@127.0.0.1:5433/flagdb`)
+  and whose gate probe reported `test DB: flagdb NOT FOUND on 127.0.0.1:5433` even with
+  `BOOTSTRAP_TEST_DB=should_not_win` in the environment.

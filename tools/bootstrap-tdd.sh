@@ -116,7 +116,7 @@ SCRATCH_DB="$TEST_DB"
 
 log "bootstrap-tdd: repo=$REPO dry_run=$DRY_RUN force=$FORCE date=$DATE"
 log "  scratch identity: database $TEST_DB as role $TEST_USER on $SCRATCH_HOST:$SCRATCH_PORT (db source: $TEST_DB_SOURCE; role source: $TEST_USER_SOURCE)"
-log "  note: pg_isready proves only that the server listens - create $TEST_DB once on the scratch cluster before its first database test (bootstrap-tdd-README.md follow-up 4)"
+log "  note: pg_isready proves only that the server listens - the generated gate probes the database itself and will print test DB: $TEST_DB NOT FOUND on $SCRATCH_HOST:$SCRATCH_PORT plus the provisioning command until $TEST_DB exists (bootstrap-tdd-README.md follow-up 4)"
 
 # ---- phase 1: stack detection ---------------------------------------------------------
 log "phase 1: stack detection"
@@ -385,6 +385,7 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
   [ -n "${port:-}" ] && probe_args+=(-p "$port")
   [ -n "${db:-}" ] && probe_args+=(-d "$db")
   [ -n "${user:-}" ] && probe_args+=(-U "$user")
+  # Step 1 - liveness: pg_isready only answers "is the server accepting connections".
   if ! command -v pg_isready >/dev/null 2>&1; then
     status=1
     echo "test DB: pg_isready not installed (expected /usr/bin/pg_isready); cannot probe $endpoint:${port:-5433}"
@@ -401,16 +402,55 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
       2) reason="no response" ;;
       *) reason="unknown status" ;;
     esac
-    if [ "$probe_rc" -eq 0 ]; then
-      echo "test DB: Postgres $endpoint:${port:-5433} database ${db:-?} (${probe_out})"
-    else
+    echo "test DB: server $endpoint:${port:-5433} $reason (pg_isready rc=$probe_rc; listening is not the same as existing)"
+    if [ "$probe_rc" -ne 0 ]; then
       status=1
-      echo "test DB: Postgres UNREACHABLE $endpoint:${port:-5433} database ${db:-?} (pg_isready rc=$probe_rc: $reason; $probe_out)"
+      echo "test DB: Postgres UNREACHABLE $endpoint:${port:-5433} database ${db:-?} ($probe_out)"
       echo "start the workspace scratch cluster as a persistent background task, then re-run:"
       echo "  bash @PGTOOL@ run"
+      echo "pytest: SKIPPED (no server is answering on $endpoint:${port:-5433})"
+      return 0
     fi
   fi
-  stage "pytest (${PY_ROOT:-.})" try_uv pytest -q -x
+  # Step 2 - existence: a listening server is not a database. pg_isready reports
+  # "accepting connections" even when the database named by -d does not exist, so the
+  # gate now probes the resolved database itself (CRITIC-BOOTSTRAP-R2 finding 1).
+  if [ -z "${db:-}" ] || [ -z "${user:-}" ]; then
+    status=1
+    echo "test DB: NOT DONE: the resolved DSN names no database or role to probe ($endpoint:${port:-5433})"
+    echo "pytest: SKIPPED (the test backend could not be named)"
+    return 0
+  fi
+  if ! command -v psql >/dev/null 2>&1; then
+    status=1
+    echo "test DB: NOT DONE: no psql client on PATH, so the gate cannot prove database $db exists; install postgresql-client or wire the stage to your own existence probe (a hermetic gate will not fetch one)"
+    echo "pytest: SKIPPED (database existence unproven)"
+    return 0
+  fi
+  local exists_out exists_rc
+  exists_out="$(psql "${probe_args[@]}" -qAt -c 'select 1' 2>&1)"; exists_rc=$?
+  if [ "$exists_rc" -eq 0 ]; then
+    echo "test DB: $db EXISTS on $endpoint:${port:-5433} as role $user (psql select 1 -> $exists_out)"
+    stage "pytest (${PY_ROOT:-.})" try_uv pytest -q -x
+    return 0
+  fi
+  status=1
+  if printf '%s' "$exists_out" | grep -qi 'does not exist'; then
+    if printf '%s' "$exists_out" | grep -qi 'role'; then
+      echo "test DB: $db NOT FOUND on $endpoint:${port:-5433} (role $user does not exist on the scratch cluster)"
+    else
+      echo "test DB: $db NOT FOUND on $endpoint:${port:-5433}"
+    fi
+  else
+    echo "test DB: $db NOT REACHABLE on $endpoint:${port:-5433} (psql rc=$exists_rc)"
+  fi
+  printf '%s\n' "$exists_out" | head -n 3 | sed 's/^/  psql: /'
+  local admin_conn="-h ${host:-127.0.0.1} -p ${port:-5433}"
+  [ -n "${socket_dir:-}" ] && admin_conn="-h ${socket_dir}"
+  echo "  provision it once, on the scratch cluster only (never a production one):"
+  echo "    psql ${admin_conn} -U ${BOOTSTRAP_PG_ADMIN_ROLE:-pgtest} -d postgres -c 'CREATE ROLE $user LOGIN;' -c 'CREATE DATABASE $db OWNER $user;'"
+  echo "  (that admin role is this workspace scratch cluster's superuser; override with BOOTSTRAP_PG_ADMIN_ROLE)"
+  echo "pytest: SKIPPED (its scratch database $db does not exist; provisioning it is the fix, weakening this stage is not)"
 }
 
 python_stages() {  # lint + format-check + typecheck (where configured) + tests
@@ -467,14 +507,25 @@ node_stages() {  # lint + format-check + tsc (gate 15) + node tests, per detecte
     if grep -q '"typecheck":' package.json; then
       stage "tsc typecheck ($root; gate 15)" npm run typecheck
     elif [ -f tsconfig.json ]; then
-      stage "tsc --noEmit ($root; gate 15)" npx tsc --project tsconfig.json --noEmit --pretty false
+      # Gate 15 (compiler) x gate 6 (no network): use the repo-local compiler only.
+      # `npx tsc` silently downloads typescript from the registry when it is not installed,
+      # which turns a hermetic done-gate into a network-dependent one (CRITIC-BOOTSTRAP-R2).
+      if [ -x node_modules/.bin/tsc ]; then
+        stage "tsc --noEmit ($root; gate 15, repo-local compiler)" node_modules/.bin/tsc --project tsconfig.json --noEmit --pretty false
+      else
+        status=1
+        echo "tsc ($root): NOT DONE: no repo-local TypeScript compiler (node_modules/.bin/tsc missing) and no typecheck script wired - install typescript in this package; the gate will not fetch a compiler through npx"
+      fi
     else
       echo "tsc ($root): SKIPPED (no typecheck script and no tsconfig.json - repo is not TS)"
     fi
     if grep -q '"test":' package.json; then
       stage "node tests ($root)" npm run test
     else
-      echo "node tests ($root): SKIPPED (no test script; see bootstrap-tdd-README.md follow-ups)"
+      # Fail closed, like the python path treats "no tests collected" as red: a detected
+      # node/TS package that runs no tests cannot certify itself as done (CRITIC-BOOTSTRAP-R2).
+      status=1
+      echo "NOT DONE: no test script wired in $root/package.json - a detected node package must run its own tests (add a test script; the gate will not call an untested package done)"
     fi
     cd "$prev"
   done
