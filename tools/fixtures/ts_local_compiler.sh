@@ -7,9 +7,8 @@ set -uo pipefail
 TOOLS="$(cd "$(dirname "$0")/.." && pwd)"
 source "$TOOLS/fixtures/fixture_lib.sh"
 BOOT="$TOOLS/bootstrap-tdd.sh"
-mkdir -p /workspace/_scratch_boot_fix3
-TMP="$(mktemp -d /workspace/_scratch_boot_fix3/ts_local_compiler.XXXXXX)" || exit 1
-trap 'rm -rf "$TMP"' EXIT
+scratch_make ts_local_compiler || exit 1  # this fixture owns this directory and removes all of it on exit
+trap scratch_remove EXIT
 poison_env
 
 make_ts_repo() {  # one arg: repo directory to create as a TS package with a wired test script

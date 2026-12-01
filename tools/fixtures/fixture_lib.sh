@@ -53,3 +53,38 @@ poison_env() {  # make every outbound path a gate could take unreachable; loopba
   export UV_OFFLINE=1 npm_config_offline=true npm_config_audit=false npm_config_fund=false
   export npm_config_cache="${TMP:?fixture temp dir must be set before poison_env}" NO_UPDATE_NOTIFIER=1
 }
+
+# Scratch ownership (CRITIC-BOOTSTRAP-R4 finding 4): every fixture creates its OWN parent directory
+# under this root and removes everything it created - temp dir, then the parent, then the root when it
+# is left empty. There is no shared fixed parent that a run recreates and nobody deletes; tools/check.sh
+# has a final stage (no_scratch_leftovers) that fails the gate if any of them survives the run. Override
+# the root with BOOT_TDD_SCRATCH_ROOT; nothing here writes outside it.
+SCRATCH_ROOT="${BOOT_TDD_SCRATCH_ROOT:-/workspace/_scratch_boot_tdd}"
+FIXTURE_NAMES="precedence node_fail_closed ts_local_compiler db_existence"
+
+scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and SCRATCH_PARENT (its parent).
+  local name="$1"
+  SCRATCH_PARENT="$SCRATCH_ROOT/$name"
+  if ! mkdir -p "$SCRATCH_PARENT"; then
+    echo "  FAIL cannot create scratch parent $SCRATCH_PARENT"
+    return 1
+  fi
+  TMP="$(mktemp -d "$SCRATCH_PARENT/XXXXXX")"
+  if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then
+    echo "  FAIL cannot create a temp dir under $SCRATCH_PARENT"
+    return 1
+  fi
+  export SCRATCH_PARENT TMP
+  return 0
+}
+
+scratch_remove() {  # remove this fixture's dir, then the parent it created, then the root when empty
+  if [ -n "${TMP:-}" ]; then rm -rf "$TMP"; fi
+  if [ -n "${SCRATCH_PARENT:-}" ] && [ -d "$SCRATCH_PARENT" ]; then
+    if ! rmdir "$SCRATCH_PARENT" 2>/dev/null; then
+      echo "  NOTE scratch parent not empty, left visible for diagnosis: $SCRATCH_PARENT"
+    fi
+  fi
+  rmdir "$SCRATCH_ROOT" 2>/dev/null
+  return 0
+}

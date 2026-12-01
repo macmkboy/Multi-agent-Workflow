@@ -75,6 +75,14 @@ TOOLS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CANON="$TOOLS_DIR/../knowledge/tdd-constitution.md"
 [ -r "$CANON" ] || die "reusable constitution not readable: $CANON (bootstrap generates CONSTITUTION.md from it; refusing to invent one)"
 PGTOOL="$TOOLS_DIR/pg-local.sh"
+# A generated repo must not depend on a path that lives outside it (CRITIC-BOOTSTRAP-R4 finding 2,
+# gate 7). pg-local.sh belongs to the machine that ran this scaffold, so what lands in a generated
+# repo is a labelled hint resolved from that script's own location - the tools/ directory name and the
+# script name - never an absolute path. It is printed only: no generated stage reads it, so a repo on a
+# host where no such script exists runs the gate exactly the same way.
+PGTOOL_REL="$(basename "$TOOLS_DIR")/$(basename "$PGTOOL")"
+PGTOOL_HINT="<this-harness>/$PGTOOL_REL"
+PGTOOL_HINT_NOTE="label: the scratch-cluster control script of the harness that ran this scaffold. It sits beside bootstrap-tdd.sh on that machine, it is not part of this repo, and this gate never runs it; on another host point this line at that host's own control script, or start Postgres any other way."
 DATE="$(date -u +%Y-%m-%d)"
 
 # Scratch test-database identity for the scaffolded DSN rule. The database and role
@@ -257,7 +265,8 @@ fill_common() { # $1=file : substitute detection results into the generated temp
     -e "s|@PY_PKG@|$PY_PKG|g" \
     -e "s|@JS_ROOTS@|$JS_ROOTS_OUT|g" \
     -e "s|@TEST_DB_MODE@|$TEST_DB_MODE|g" \
-    -e "s|@PGTOOL@|$PGTOOL|g" \
+    -e "s|@PGTOOL@|$PGTOOL_HINT|g" \
+    -e "s|@PGTOOLNOTE@|$PGTOOL_HINT_NOTE|g" \
     -e "s|@REPO@|$REPO|g" \
     "$1"
 }
@@ -288,7 +297,10 @@ write_constitution() {
     if [ "$TEST_DB_MODE" = "postgres" ]; then
       printf '> - Postgres test backend: yes; the single DSN rule lives in %s/tests/dsn_env.py;\n' "$PY_ROOT"
       printf '>   this repo'\''s scratch database: %s as role %s on %s:%s (credential-free; provision it\n' "$TEST_DB" "$TEST_USER" "$SCRATCH_HOST" "$SCRATCH_PORT"
-      printf '>   once and start it with %s - see knowledge/local-postgres.md)\n' "$PGTOOL"
+      printf ">   once with the scratch-cluster control script of the harness that ran this scaffold,\n"
+      printf ">   %s. That label sits beside bootstrap-tdd.sh on the machine that ran the scaffold; it is\n" "$PGTOOL_HINT"
+      printf ">   not part of this repo and this repo has no dependency on it. Another host points that\n"
+      printf ">   line at its own control script, or starts Postgres any other way.)\n"
     else
       printf '> - Postgres test backend: no (no Postgres dependency found in the manifests)\n'
     fi
@@ -339,6 +351,12 @@ try_uv() {  # prefer an installed binary, else run through the repo's uv environ
   if command -v "$bin" >/dev/null 2>&1; then "$bin" "$@"; else uv run "$bin" "$@"; fi
 }
 
+field_status_of() {  # one arg: interpreter output; echoes the status field of its LAST line, empty if there is none
+  local status_field rest
+  IFS=$'\x1f' read -r status_field rest <<< "$(printf '%s\n' "$1" | tail -n 1)"
+  printf '%s' "${status_field:-}"
+}
+
 python_db_stages() {  # name the DB backend the tests actually use, then run pytest
   if [ "${TEST_DB_MODE:-none}" != "postgres" ]; then
     echo "test DB: none (no Postgres dependency detected in this repo's manifests)"
@@ -366,12 +384,20 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
   # interpreter can name the backend the stage still reports UNRESOLVED with status 1,
   # a refusal is still reported as a refusal, and no path reaches DONE with the database
   # absent, unreachable, or unnamed.
-  local dsn_line="" dsn_rc=1 dsn_via="" dsn_fallback=""
+  local dsn_line="" dsn_rc=1 dsn_via="" dsn_fallback="" dsn_skip="no fallback was needed (one interpreter ran the rule)"
   if command -v uv >/dev/null 2>&1; then
     dsn_line=$(uv run --no-sync python -m dsn_env 2>&1)
     dsn_rc=$?
     if [ "$dsn_rc" -eq 0 ] && [ -n "$dsn_line" ]; then
       dsn_via="uv run --no-sync python -m dsn_env"
+    elif [ "$(field_status_of "$dsn_line")" = "refused" ]; then
+      # The rule RAN under uv and refused its target: tests/dsn_env.py prints a refused field line and
+      # exits 2. That verdict is terminal, so the stdlib fallback is skipped on purpose - running the
+      # same rule a second time printed the refusal reason twice (CRITIC-BOOTSTRAP-R4 finding 3). uv's
+      # exit code and field line are kept untouched, so the refusal below is still reported as a refusal
+      # with exit 2 semantics and status=1: fail-closed behaviour is unchanged, only the echo is deduplicated.
+      dsn_via="uv run --no-sync python -m dsn_env"
+      dsn_skip="stdlib fallback skipped: the rule already ran under uv and its refusal (tests/dsn_env.py exit 2) is terminal, so re-running it would print the same reason twice"
     else
       dsn_fallback="uv run --no-sync exit $dsn_rc: $(printf '%s\n' "$dsn_line" | head -n 1)"
       dsn_line=""
@@ -390,24 +416,26 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
       return 0
     fi
   fi
-  if [ -n "$dsn_fallback" ]; then
-    echo "test DB: DSN resolved by $dsn_via | fallback because $dsn_fallback"
-  else
-    echo "test DB: DSN resolved by $dsn_via"
-  fi
   # The module prints exactly one field line; uv progress noise would precede it, so the
-  # fields are parsed from the last line, never from the first.
+  # fields are parsed from the last line, never from the first. Parsing happens before the verdict
+  # is echoed, so that a refusal is stated exactly once (CRITIC-BOOTSTRAP-R4 finding 3).
   dsn_line=$(printf '%s\n' "$dsn_line" | tail -n 1)
   # Fields use the 0x1f unit separator, not whitespace: bash collapses whitespace IFS
   # runs, so an empty socket-dir or note field would shift every column that follows
   # (the 0x1f lesson). Keep IFS=$'\x1f' here.
   local dsn_status host port db user socket_dir note
   IFS=$'\x1f' read -r dsn_status host port db user socket_dir note <<< "$dsn_line"
-  if [ "${dsn_status:-}" = "refused" ]; then  # the module's own verdict field
+  if [ "${dsn_status:-}" = "refused" ]; then  # the module's own verdict field, printed exactly once
     status=1
-    echo "test DB: DSN RULE REFUSED (tests/dsn_env.py exit $dsn_rc): ${note:-$dsn_line}"
+    echo "test DB: DSN RULE REFUSED (tests/dsn_env.py exit $dsn_rc via $dsn_via): ${note:-$dsn_line}"
+    echo "test DB: $dsn_skip"
     echo "pytest: SKIPPED (the DSN rule refused before any test could run)"
     return 0
+  fi
+  if [ -n "$dsn_fallback" ]; then
+    echo "test DB: DSN resolved by $dsn_via | fallback because $dsn_fallback"
+  else
+    echo "test DB: DSN resolved by $dsn_via"
   fi
   if [ "$dsn_rc" -ne 0 ] || [ "${dsn_status:-}" != "ok" ]; then
     status=1  # a broken toolchain is reported as unresolved, never dressed up as a refusal
@@ -444,8 +472,8 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
     if [ "$probe_rc" -ne 0 ]; then
       status=1
       echo "test DB: Postgres UNREACHABLE $endpoint:${port:-5433} database ${db:-?} ($probe_out)"
-      echo "start the workspace scratch cluster as a persistent background task, then re-run:"
-      echo "  bash @PGTOOL@ run"
+      echo "start a scratch cluster as a persistent background task, then re-run this gate:"
+      echo "  bash @PGTOOL@ run   # @PGTOOLNOTE@"
       echo "pytest: SKIPPED (no server is answering on $endpoint:${port:-5433})"
       return 0
     fi

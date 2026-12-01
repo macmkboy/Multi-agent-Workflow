@@ -5,9 +5,8 @@ set -uo pipefail
 TOOLS="$(cd "$(dirname "$0")/.." && pwd)"
 source "$TOOLS/fixtures/fixture_lib.sh"
 BOOT="$TOOLS/bootstrap-tdd.sh"
-mkdir -p /workspace/_scratch_boot_fix3
-TMP="$(mktemp -d /workspace/_scratch_boot_fix3/node_fail_closed.XXXXXX)" || exit 1
-trap 'rm -rf "$TMP"' EXIT
+scratch_make node_fail_closed || exit 1  # this fixture owns this directory and removes all of it on exit
+trap scratch_remove EXIT
 poison_env
 
 A="$TMP/no_test_pkg"

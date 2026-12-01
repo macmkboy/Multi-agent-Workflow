@@ -148,7 +148,7 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
   `DONE: check.sh exit 0`; production-DSN refusal exits the gate with the DSN redacted;
   re-run idempotent; `--force` replaces on demand.
 
-## Verified 2026-12-01 (BOOT-FIX run 20261201-equityscout-tdd-replication)
+## Verified 2026-12-01 (BOOT-FIX; provenance: tasks/20261201-equityscout-tdd-replication/)
 
 Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX-STATUS.md`.
 
@@ -182,7 +182,7 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX-STATUS.md`.
   after verification; `bash -n tools/bootstrap-tdd.sh` is clean and `grep for foreign database names` over the
   tool returns 0.
 
-## Verified 2026-12-01 (BOOT-FIX2 run 20261201-equityscout-tdd-replication)
+## Verified 2026-12-01 (BOOT-FIX2; provenance: tasks/20261201-equityscout-tdd-replication/)
 
 Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX2-STATUS.md`. Four critic
 follow-ups closed on throwaway fixtures under `/workspace/_scratch_boot_fix2` (all deleted, and every
@@ -215,7 +215,7 @@ scratch database and role created on 127.0.0.1:5433 dropped again).
   and whose gate probe reported `test DB: flagdb NOT FOUND on 127.0.0.1:5433` even with
   `BOOTSTRAP_TEST_DB=should_not_win` in the environment.
 
-## Updated 2026-12-01 (BOOT-FIX3 run 20261201-equityscout-tdd-replication)
+## Updated 2026-12-01 (BOOT-FIX3; provenance: tasks/20261201-equityscout-tdd-replication/)
 
 Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX3-STATUS.md`.
 
@@ -247,3 +247,26 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX3-STATUS.md`.
      under a poisoned `http_proxy`; with a repo-local compiler present the gate calls
      `node_modules/.bin/tsc --project tsconfig.json --noEmit`.
    - `fixture_lib.sh` - shared assertions and the poisoned-environment helper; sourced, never run.
+## Updated 2026-12-01 (BOOT-FIX4; provenance: tasks/20261201-equityscout-tdd-replication/)
+
+Five tidy-ups from CRITIC-BOOTSTRAP-R4, all inside `tools/` (note the headings above: the run id now
+appears only in the `tasks/<run-id>/` path shape, because `tools/check.sh` blanks out that shape and
+scans the rest of the line).
+
+- `tools/fixtures/db_existence.sh`: every `DROP` is its own `psql` invocation, in the pre-clean as in the
+  teardown, and a failing statement is reported instead of discarded. Two statements in one `-c` form a
+  single implicit transaction, where a failing `DROP DATABASE` aborts the `DROP ROLE` with it (gate 11).
+- Generated `scripts/check.sh` and `CONSTITUTION.md` no longer carry the scaffolding machine's absolute
+  path. The scratch-cluster hint is a labelled placeholder (`<this-harness>/tools/pg-local.sh`) plus a note
+  that it belongs to the machine that ran the scaffold and that another host points it at its own. No
+  generated stage reads it, so the gate behaves identically where it does not exist.
+- A `tests/dsn_env.py` refusal (exit 2) prints its reason once: it is a terminal verdict, so the stdlib
+  fallback is skipped and the gate says why. Fail-closed behaviour and the exit 2 semantics are unchanged.
+- Fixtures own their scratch: each creates `<root>/<fixture>` under `BOOT_TDD_SCRATCH_ROOT` (default
+  `/workspace/_scratch_boot_tdd`) and removes all of it - temp dir, its own parent, and the root when left
+  empty. The shared fixed parent that used to survive every run is gone, and `tools/check.sh` ends with a
+  `no fixture scratch left behind` stage that fails the gate if any scratch tree survives.
+- `tools/check.sh` no longer exempts whole lines that carry this unit's run id: the `tasks/<run-id>/` shape
+  is blanked out first and the rest of the line is still scanned, so a run id travelling with a genuine
+  foreign reference is caught.
+Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.

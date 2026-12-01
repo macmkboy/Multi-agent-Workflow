@@ -16,15 +16,24 @@ HOST=""
 PORT=""
 STOP_CLUSTER=0
 
-mkdir -p /workspace/_scratch_boot_fix3
-TMP="$(mktemp -d /workspace/_scratch_boot_fix3/db_existence.XXXXXX)" || exit 1
+scratch_make db_existence || exit 1  # this fixture owns this directory and removes all of it on exit
 
 pg_ready() {
   pg_isready -q -h "${HOST:-127.0.0.1}" -p "${PORT:-5433}" -U "$ADMIN_ROLE" -d postgres >/dev/null 2>&1
 }
 
-admin_sql() {  # one arg: SQL statement list safe to run in one implicit transaction
-  psql -h "${HOST:-127.0.0.1}" -p "${PORT:-5433}" -U "$ADMIN_ROLE" -d postgres -q -c "$1"
+admin_sql() {  # one arg: exactly ONE statement, in its own psql invocation. Two statements in a single
+              # -c form one implicit transaction, where a failing DROP DATABASE aborts the DROP ROLE with
+              # it (gate 11), so no statement list is ever issued here and a failure is reported rather
+              # than discarded.
+  local sql="$1" out rc
+  out="$(psql -h "${HOST:-127.0.0.1}" -p "${PORT:-5433}" -U "$ADMIN_ROLE" -d postgres -q -c "$sql" 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "  psql statement failed (rc=$rc): $sql"
+    printf '%s\n' "$out" | sed 's/^/      psql| /'
+  fi
+  return "$rc"
 }
 
 provision_scratch() {  # CREATE DATABASE cannot run inside a multi-statement transaction: two -c flags
@@ -38,11 +47,11 @@ show_gate() {  # one arg: captured gate output; echoes the lines that carry the 
 
 cleanup() {
   if pg_ready; then
-    admin_sql "DROP DATABASE IF EXISTS $DB;" > /dev/null 2>&1
-    admin_sql "DROP ROLE IF EXISTS $ROLE;" > /dev/null 2>&1
+    admin_sql "DROP DATABASE IF EXISTS $DB;"
+    admin_sql "DROP ROLE IF EXISTS $ROLE;"
   fi
   if [ "$STOP_CLUSTER" -eq 1 ]; then bash "$PGL" stop > /dev/null 2>&1; fi
-  rm -rf "$TMP"
+  scratch_remove
 }
 trap cleanup EXIT
 
@@ -101,7 +110,9 @@ def test_scratch_backend_is_loopback() -> None:
     assert "127.0.0.1" in dsn
 PYTEST
 
-admin_sql "DROP DATABASE IF EXISTS $DB; DROP ROLE IF EXISTS $ROLE;" > /dev/null 2>&1
+# pre-clean of debris from a killed earlier run: two invocations, both errors reported (gate 11)
+admin_sql "DROP DATABASE IF EXISTS $DB;"
+admin_sql "DROP ROLE IF EXISTS $ROLE;"
 bash "$BOOT" "$REPO" > "$TMP/scaffold.log" 2>&1; rc=$?
 expect_rc "scaffold succeeds" 0 "$rc"
 
