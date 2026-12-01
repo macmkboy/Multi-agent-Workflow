@@ -21,8 +21,9 @@ shim, cross-process shm + semaphore acquisition work.
 
 ## Using it
 ```bash
-bash /workspace/multiagent/tools/pg-local.sh status   # PG UP / PG DOWN
-bash /workspace/multiagent/tools/pg-local.sh ensure   # init if needed + start if down + create role/db
+bash /workspace/multiagent/tools/pg-local.sh status   # PG UP (pg_isready: accepting) / PG STARTING (listens, not accepting) / PG DOWN
+bash /workspace/multiagent/tools/pg-local.sh ensure   # init if needed + start if down + wait until ACCEPTING + create role/db
+                                                      # a failed provision is a named failure, never "PG UP"
 bash /workspace/multiagent/tools/pg-local.sh run      # postmaster in foreground (use as a persistent background task)
 bash /workspace/multiagent/tools/pg-local.sh stop     # stop when the unit is finished
 bash /workspace/multiagent/tools/pg-local.sh dsn      # postgres://clinic@127.0.0.1:5433/clinic_test

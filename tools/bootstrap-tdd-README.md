@@ -286,8 +286,8 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
 - Sweep failure fails the stage: a sweep that cannot complete makes `scratch_make` return 1 (the fixture
   exits 1, the stage prints its non-zero code) instead of only printing FAIL.
 
-- Warm-up stage: `tools/check.sh` runs `pg-local.sh ensure` once (idempotent) before any fixture
-  scaffolds, closing the cold-start race that made the first gate run after a cluster stop red
+- Warm-up stage: `tools/check.sh` runs `pg-local.sh ensure` (idempotent, bounded, retried as below) before
+  any fixture scaffolds, closing the cold-start race that made the first gate run after a cluster stop red
   (TOOLS-GATE2 flake capture).
 
 ## TOOLS-GATE3 guard rails (CRITIC-TOOLS-GATE2 notes closed)
@@ -296,11 +296,16 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
   `pg-local.sh ensure` up to `WARM_MAX_ATTEMPTS=4` times, each under `timeout 90s`, with a fixed
   `WARM_RETRY_SLEEP_S=10` between attempts, and confirms readiness with `pg-local.sh status` instead of
   trusting ensure's own message. No attempt is unbounded and a cluster that still cannot come up stays
-  a red stage. Honest caveat: this does NOT fix pg-local.sh itself, which is outside this unit's file
-  set - its `ensure` still waits a fixed `sleep 4` and then makes ONE `port_alive` probe, so a slow
-  cluster can still print "PG FAILED" on the first attempt. The gate-level retry is the safety net; the
-  root cause belongs in a follow-up that makes pg-local.sh poll readiness with a bounded timeout. Three
-  genuinely cold boots (cluster fully stopped between each) all exited 0 on attempt 1 in this run.
+  a red stage. What `pg-local.sh ensure` actually does now (TOOLS-GATE4 + TOOLS-GATE4R closed the root
+  cause that this bullet used to defer to a follow-up): it polls `port_alive` every `PG_READY_POLL_S=0.5 s`
+  up to `PG_READY_TIMEOUT_S=60 s` - no fixed `sleep 4`, no single probe - and then, before it issues any
+  SQL, polls `pg_isready` for "accepting connections", because a port that merely LISTENS opens before
+  recovery is finished and every statement made in that gap is rejected with `FATAL: the database system is
+  starting up` (SQLSTATE 57P03). Both polls share one budget and every sleep inside it is clamped to the
+  time remaining, so `ensure` names its own failure before this stage's `timeout 90s` can kill it, and the
+  scratch role/db provisioning's exit status is acted on: a failed provision is `PG FAILED ... provisioning
+  FAILED`, never `PG UP`. The 4 x 90 s gate-level retry below is kept as defense-in-depth, not as the fix.
+  Three genuinely cold boots (cluster fully stopped between each) all exited 0 on attempt 1 in this run.
 - Scratch root is now an exact path, not a basename pattern. `scratch_root_ok` accepts a root only if it
   is the declared root or a descendant of it, sits directly inside `SCRATCH_PARENT_DIR` (which is derived
   from the default root, so an override cannot move it), and still matches the `_scratch_boot*` namespace.

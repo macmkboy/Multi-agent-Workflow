@@ -4,13 +4,22 @@
 # for shmget/semget and cannot create /dev/shm). Durable locations only - never
 # /tmp, which gets wiped between sessions.
 #
-#   status  : is it up?
+#   status  : is the cluster ACCEPTING connections? (pg_isready - not merely a listening port)
 #   init    : build shim + initdb cluster (idempotent)
-#   ensure  : init if needed, start if down, poll readiness (bounded), create scratch role/db  <- keepalive entry point
+#   ensure  : init if needed, start if down, wait for ACCEPTING (bounded), then create the scratch
+#             role/db and name any provisioning failure  <- keepalive entry point
 #   run     : run the postmaster in the foreground (use with a persistent background task)
 #   stop    : stop the cluster
 #   dsn     : print the standard scratch DSN
 #   sql     : run SQL against the scratch database
+#
+# Two readiness states, and only the second one may gate SQL (CRITIC-TOOLS-GATE4 finding 1):
+#   listening - the TCP socket takes a connect. Postgres opens this BEFORE recovery is finished.
+#   accepting - pg_isready rc 0: the postmaster answers startup packets, so psql statements can run.
+# On this host the gap is 2.7-15.9 s (Postgres's own log), and every statement made inside it is rejected
+# with FATAL 57P03 "the database system is starting up". Provisioning on the first signal is provisioning
+# that never happened, so `ensure` gates on ACCEPTING and never prints "PG UP" over a failed provision.
+# ("listening is not the same as accepting" - tools/bootstrap-tdd.sh:454, tools/fixtures/db_existence.sh:22.)
 #
 # Standard scratch DSN: postgres://clinic@127.0.0.1:5433/clinic_test  (trust auth)
 # Port 5432 belongs to the phone's Termux Postgres; test suites use 5433.
@@ -20,12 +29,20 @@ ROOT=/workspace/.tools/sysvshm
 PGDATA=/workspace/.local/pgdata
 PGBIN=/usr/lib/postgresql/18/bin
 PGPORT=5433
+PGADMIN_ROLE=pgtest          # initdb superuser of this cluster (Postgres refuses uid 0)
+PGSCRATCH_ROLE=clinic        # the harness scratch identity, same literals as the DSN below
+PGSCRATCH_DB=clinic_test
 # Bounded readiness (TOOLS-GATE4, CRITIC-TOOLS-GATE3 finding 1): readiness is POLLED, never guessed by a
-# fixed sleep. The poll bound sits below tools/check.sh's 90 s per-attempt warm timeout on purpose, so a
-# cluster that never comes up always reaches this script's own NAMED failure before the gate kills it.
-# Both knobs are env-overridable (stdlib-only) so the poll can be tested without touching the scratch cluster.
-PG_READY_TIMEOUT_S="${PG_READY_TIMEOUT_S:-60}"
-PG_READY_POLL_S="${PG_READY_POLL_S:-0.5}"
+# fixed sleep. Both knobs are env-overridable (stdlib-only) so the wait can be tested against dummy ports
+# without touching the scratch cluster.
+PG_READY_TIMEOUT_S="${PG_READY_TIMEOUT_S:-60}"   # whole seconds: ONE shared budget for both readiness polls
+PG_READY_POLL_S="${PG_READY_POLL_S:-0.5}"        # seconds between probes (fractional allowed)
+# The budget must END inside the gate's own per-attempt timeout (tools/check.sh WARM_TIMEOUT_S=90), otherwise
+# `timeout 90` kills `ensure` before `ensure` can name its own failure (CRITIC-TOOLS-GATE4 finding 2, which
+# also covered PG_READY_TIMEOUT_S=90 == WARM_TIMEOUT_S=90 and a PG_READY_POLL_S=10 sleep overshooting a 3 s
+# bound). A knob above the cap is clamped AND the clamp is announced, never applied silently.
+GATE_WARM_TIMEOUT_S="${GATE_WARM_TIMEOUT_S:-90}"   # mirrors tools/check.sh:91
+PG_READY_HEADROOM_S="${PG_READY_HEADROOM_S:-10}"   # the budget has to finish this far inside the gate's kill
 export LD_PRELOAD="$ROOT/shim.so"
 
 port_alive() {
@@ -36,15 +53,69 @@ except OSError:
     sys.exit(1)" 2>/dev/null
 }
 
-wait_for_ready() {  # bounded readiness poll: probe every PG_READY_POLL_S until PG_READY_TIMEOUT_S is spent.
-  # Returns 0 THE MOMENT the port answers (an already-up cluster costs one probe, no sleep), and 1 only
-  # when the stated bound is exhausted. Never an unbounded wait, never a busy loop.
-  local deadline=$(( SECONDS + PG_READY_TIMEOUT_S ))
-  while ! port_alive; do
-    if [ "$SECONDS" -ge "$deadline" ]; then return 1; fi
-    sleep "$PG_READY_POLL_S"
-  done
+pg_accepting() {  # the strong predicate: pg_isready rc 0 == the postmaster ACCEPTS connections.
+  # rc 1 (rejecting, e.g. FATAL 57P03 during recovery) and rc 2 (no response, e.g. a TCP listener that is
+  # not Postgres at all) both mean NOT ready. pg_isready is installed here and is already the repo's own
+  # liveness convention (tools/bootstrap-tdd.sh:454 and :471, tools/fixtures/db_existence.sh:22).
+  pg_isready -q -t 2 -h 127.0.0.1 -p "$PGPORT" -U "$PGADMIN_ROLE" -d postgres >/dev/null 2>&1
+}
+
+ready_budget() {  # validate + clamp the two wait knobs (CRITIC-TOOLS-GATE4 findings 2 and 5). Every bad knob
+  # is a NAMED failure, not a bare `set -u` crash, and the wait budget is capped inside the gate's timeout.
+  is_whole_number "$PG_READY_TIMEOUT_S" || fail "PG_READY_TIMEOUT_S='$PG_READY_TIMEOUT_S' is not a whole number of seconds"
+  is_whole_number "$GATE_WARM_TIMEOUT_S" || fail "GATE_WARM_TIMEOUT_S='$GATE_WARM_TIMEOUT_S' is not a whole number of seconds"
+  is_whole_number "$PG_READY_HEADROOM_S" || fail "PG_READY_HEADROOM_S='$PG_READY_HEADROOM_S' is not a whole number of seconds"
+  is_positive_number "$PG_READY_POLL_S" || fail "PG_READY_POLL_S='$PG_READY_POLL_S' is not a positive number of seconds (0 would spin)"
+  local cap=$(( GATE_WARM_TIMEOUT_S - PG_READY_HEADROOM_S ))
+  [ "$cap" -ge 1 ] || fail "the readiness cap is ${cap}s: GATE_WARM_TIMEOUT_S=$GATE_WARM_TIMEOUT_S minus PG_READY_HEADROOM_S=$PG_READY_HEADROOM_S must leave at least 1s"
+  if [ "$PG_READY_TIMEOUT_S" -gt "$cap" ]; then
+    echo "PG NOTE: PG_READY_TIMEOUT_S=$PG_READY_TIMEOUT_S clamped to ${cap}s (gate warm timeout ${GATE_WARM_TIMEOUT_S}s minus ${PG_READY_HEADROOM_S}s headroom)"
+    PG_READY_TIMEOUT_S="$cap"
+  fi
+  PG_READY_POLL_WHOLE="${PG_READY_POLL_S%%.*}"   # integer part, for the sleep clamp below
+  READY_DEADLINE=$(( SECONDS + PG_READY_TIMEOUT_S ))
+}
+
+poll_sleep() {  # the clamp: sleep min(PG_READY_POLL_S, time left), never past READY_DEADLINE.
+  # Returns 1 when the budget is spent, so a bound of 3 s can no longer overshoot to 4 s (finding 2).
+  # A fractional interval needs no float arithmetic here: if its whole-second part is already >= the time
+  # left, sleeping the time left is the smaller wait; otherwise the interval cannot overshoot.
+  local nap=$(( READY_DEADLINE - SECONDS ))
+  [ "$nap" -le 0 ] && return 1
+  if [ "$PG_READY_POLL_WHOLE" -ge "$nap" ]; then sleep "$nap"; else sleep "$PG_READY_POLL_S"; fi
   return 0
+}
+
+wait_port_alive() {  # stage 1 of the bounded wait: the listen socket answers. Shares READY_DEADLINE with stage 2.
+  while ! port_alive; do poll_sleep || return 1; done
+  return 0
+}
+
+wait_pg_accepting() {  # stage 2: the postmaster answers startup packets, so the provisioning SQL can run.
+  while ! pg_accepting; do poll_sleep || return 1; done
+  return 0
+}
+
+is_whole_number() {  # one arg: 0 when the value is digits only.
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+is_positive_number() {  # one arg: 0 when the value is a positive decimal number (integer or fractional, > 0).
+  local v="$1"
+  case "$v" in ''|*[!0-9.]*) return 1 ;; esac
+  case "$v" in
+    *.*) case "${v%%.*}" in ''|*[!0-9]*) return 1 ;; esac
+         case "${v#*.}"  in ''|*[!0-9]*) return 1 ;; esac ;;
+  esac
+  [ "${v%%.*}" -ge 1 ] && return 0
+  case "$v" in *[1-9]*) return 0 ;; esac   # 0.x counts only if it carries a non-zero digit
+  return 1
+}
+
+fail() {  # one arg: the reason. Every failure of this script is named the same way, on stdout, exit 1.
+  echo "PG FAILED: $*"
+  exit 1
 }
 
 build_shim() {
@@ -58,13 +129,35 @@ init_cluster() {
   runuser -u pgtest -- "$PGBIN/initdb" -D "$PGDATA" -U pgtest --auth=trust --no-locale >/dev/null
 }
 
-ensure_db() {
-  runuser -u pgtest -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d postgres -tAc \
-    "SELECT 1 FROM pg_roles WHERE rolname='clinic'" | grep -q 1 || \
-    runuser -u pgtest -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d postgres -c "CREATE ROLE clinic LOGIN;" >/dev/null
-  runuser -u pgtest -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d postgres -tAc \
-    "SELECT 1 FROM pg_database WHERE datname='clinic_test'" | grep -q 1 || \
-    runuser -u pgtest -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d postgres -c "CREATE DATABASE clinic_test OWNER clinic;" >/dev/null
+admin_sql() {  # one arg: exactly ONE statement, in its own psql call. The rc is reported, never discarded.
+  local sql="$1" out rc
+  out="$(runuser -u "$PGADMIN_ROLE" -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d postgres -q -c "$sql" 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "  provision statement failed (psql rc=$rc): $sql"
+    printf '%s\n' "$out" | sed 's/^/    psql| /'
+  fi
+  return "$rc"
+}
+
+pg_object_exists() {  # one arg: a -tAc guard query. 0 when the object is already there.
+  runuser -u "$PGADMIN_ROLE" -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d postgres -tAc "$1" 2>/dev/null | grep -q 1
+}
+
+ensure_role() {
+  pg_object_exists "SELECT 1 FROM pg_roles WHERE rolname='$PGSCRATCH_ROLE'" && return 0
+  admin_sql "CREATE ROLE $PGSCRATCH_ROLE LOGIN;"
+}
+
+ensure_database() {
+  pg_object_exists "SELECT 1 FROM pg_database WHERE datname='$PGSCRATCH_DB'" && return 0
+  admin_sql "CREATE DATABASE $PGSCRATCH_DB OWNER $PGSCRATCH_ROLE;"
+}
+
+ensure_db() {  # provision the scratch identity. Any statement that fails fails the function (gate 4):
+  # a rejected CREATE is NOT benign idempotency, it is provisioning that did not happen.
+  ensure_role || return 1
+  ensure_database || return 1
 }
 
 start_detached() {
@@ -72,25 +165,37 @@ start_detached() {
     -c listen_addresses=127.0.0.1 -c dynamic_shared_memory_type=sysv \
     -c max_wal_senders=0 -c max_parallel_workers=0 -c shared_buffers=32MB \
     >> "$PGDATA/pg.log" 2>&1 &
-  # No fixed sleep here (TOOLS-GATE4): launching is this function's only job. Readiness is polled once,
-  # with a stated bound, by wait_for_ready in the ensure path.
+  # No fixed sleep here (TOOLS-GATE4): launching is this function's only job. Readiness is polled with one
+  # stated bound by wait_port_alive then wait_pg_accepting in the ensure path.
 }
 
 case "${1:-status}" in
   status)
-    if port_alive; then echo "PG UP 127.0.0.1:$PGPORT"; else echo "PG DOWN 127.0.0.1:$PGPORT"; fi ;;
+    # Accepting, not merely listening: a port that answers while the postmaster is still in recovery is
+    # NOT usable, and check.sh's warm stage confirms readiness with this line.
+    if pg_accepting; then
+      echo "PG UP 127.0.0.1:$PGPORT"
+    elif port_alive; then
+      echo "PG STARTING 127.0.0.1:$PGPORT (listen socket open, pg_isready: not accepting connections)"
+    else
+      echo "PG DOWN 127.0.0.1:$PGPORT"
+    fi ;;
   init)
     build_shim && init_cluster && echo "INIT OK ($PGDATA)" ;;
   ensure)
-    build_shim && init_cluster
-    port_alive || start_detached
-    # TOOLS-GATE4: the fixed sleep 4 + single probe is replaced by the bounded poll. Already-up costs one
-    # probe (no sleep); a starting cluster is re-probed every PG_READY_POLL_S up to PG_READY_TIMEOUT_S.
-    if wait_for_ready; then
-      ensure_db; echo "PG UP 127.0.0.1:$PGPORT"
-    else
-      echo "PG FAILED: 127.0.0.1:$PGPORT never answered within ${PG_READY_TIMEOUT_S}s (see $PGDATA/pg.log)"; exit 1
-    fi ;;
+    # TOOLS-GATE4R (CRITIC-TOOLS-GATE4 finding 1): the wait is TWO stages on ONE bounded budget, and the
+    # provisioning SQL runs only after stage 2 - pg_isready accepting - because statements issued in the
+    # listening-but-not-accepting gap are all rejected with FATAL 57P03 and provisioning would silently
+    # not happen. ensure_db's rc is acted on: no "PG UP" over a failed provision.
+    ready_budget
+    build_shim && init_cluster || fail "cannot build the SysV shim or initialise $PGDATA (see $PGDATA/pg.log)"
+    if ! pg_accepting; then                 # already accepting = ONE probe, no sleep, no second postmaster
+      port_alive || start_detached
+      wait_port_alive   || fail "127.0.0.1:$PGPORT never opened its listen socket within ${PG_READY_TIMEOUT_S}s (see $PGDATA/pg.log)"
+      wait_pg_accepting || fail "127.0.0.1:$PGPORT listens but pg_isready never reported accepting connections within ${PG_READY_TIMEOUT_S}s: the cluster is not usable for SQL (see $PGDATA/pg.log)"
+    fi
+    ensure_db || fail "127.0.0.1:$PGPORT is accepting but role '$PGSCRATCH_ROLE' / database '$PGSCRATCH_DB' provisioning FAILED above - scratch identity not created (see $PGDATA/pg.log)"
+    echo "PG UP 127.0.0.1:$PGPORT" ;;
   run)
     build_shim && init_cluster
     exec runuser -u pgtest -- "$PGBIN/postgres" -D "$PGDATA" -p "$PGPORT" \
@@ -99,9 +204,9 @@ case "${1:-status}" in
   stop)
     runuser -u pgtest -- "$PGBIN/pg_ctl" -D "$PGDATA" stop -m fast ;;
   dsn)
-    echo "postgres://clinic@127.0.0.1:$PGPORT/clinic_test" ;;
+    echo "postgres://${PGSCRATCH_ROLE}@127.0.0.1:${PGPORT}/${PGSCRATCH_DB}" ;;
   sql)
-    shift; runuser -u pgtest -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d clinic_test -c "$*" ;;
+    shift; runuser -u "$PGADMIN_ROLE" -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d "$PGSCRATCH_DB" -c "$*" ;;
   *)
     echo "usage: pg-local.sh {status|init|ensure|run|stop|dsn|sql}" ; exit 2 ;;
 esac

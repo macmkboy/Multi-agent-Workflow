@@ -134,13 +134,17 @@ inventory_covers_fixtures() {  # nothing under fixtures/ may sit unrecognised (T
 run_stage "bash -n (tools + fixtures)" syntax_all
 run_stage "fixture inventory covers every file in fixtures/" inventory_covers_fixtures
 # Bounded warm retry, kept as defense-in-depth (TOOLS-GATE3 finding 2, CRITIC-TOOLS-GATE2 row 15).
-# ROOT CAUSE NOW FIXED IN pg-local.sh (TOOLS-GATE4, CRITIC-TOOLS-GATE3 finding 1): its `ensure` no longer
-# sleeps a fixed 4 s and probes once - it polls port_alive every PG_READY_POLL_S=0.5 s up to
-# PG_READY_TIMEOUT_S=60 s, returning as soon as the port answers and printing a named "PG FAILED" only when
-# that bound is exhausted. That bound sits BELOW this stage's 90 s per-attempt timeout on purpose, so
-# ensure always reaches its own named failure before the gate can kill it. The retry below still stands:
-# a cluster that cannot come up within its own bound is retried a FIXED number of times and then confirmed
-# with `status` rather than trusting ensure's message. Nothing here is unbounded, and a cluster that still
+# The root cause is now fixed in pg-local.sh, in two steps (TOOLS-GATE4 fixed the waiting, TOOLS-GATE4R
+# fixed the readiness SEMANTICS - CRITIC-TOOLS-GATE4 finding 1): `ensure` polls port_alive every
+# PG_READY_POLL_S=0.5 s and then, before touching SQL, polls pg_isready for "accepting connections", because
+# a port that merely LISTENS opens before recovery finishes and every statement issued in that gap is
+# rejected with FATAL 57P03 "the database system is starting up". ensure_db's exit status is acted on, so a
+# failed provisioning is a named "PG FAILED ... provisioning FAILED", never "PG UP". Both polls share ONE
+# budget (PG_READY_TIMEOUT_S=60 s, clamped to GATE_WARM_TIMEOUT_S-HEADROOM) whose every sleep is clamped to
+# the time left, so ensure always reaches its own named failure before this stage's 90 s `timeout` can kill
+# it. The retry below still stands: a cluster that cannot come up within its own bound is retried a FIXED
+# number of times and then confirmed with `status` - which is now the same pg_isready predicate, not a raw
+# connect - rather than trusting ensure's message. Nothing here is unbounded, and a cluster that still
 # cannot come up stays a NAMED failure of this stage.
 WARM_MAX_ATTEMPTS=4
 WARM_TIMEOUT_S=90
