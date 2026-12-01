@@ -61,6 +61,27 @@ poison_env() {  # make every outbound path a gate could take unreachable; loopba
 # the root with BOOT_TDD_SCRATCH_ROOT; nothing here writes outside it.
 SCRATCH_ROOT="${BOOT_TDD_SCRATCH_ROOT:-/workspace/_scratch_boot_tdd}"
 
+# Declared scratch namespace (TOOLS-GATE2, CRITIC-TOOLS-GATE1 findings 2-3): every scratch parent a
+# fixture may create - and therefore every directory the sweep in scratch_make may touch - must live
+# under a directory named _scratch_boot*. A root outside it is refused before anything is created, so
+# a fixture that overrides its own root can neither hide debris from the leftover stage nor expose
+# foreign directories to the sweep.
+SCRATCH_NAMESPACE='_scratch_boot*'
+
+fixture_name_ok() {  # one arg: candidate fixture name. Refuses empty names and anything outside [A-Za-z0-9_-].
+  case "$1" in
+    ''|*[!A-Za-z0-9_-]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+scratch_root_ok() {  # one arg: scratch root. Refuses roots outside the declared namespace.
+  case "$(basename "$1")" in
+    ${SCRATCH_NAMESPACE}) return 0 ;;  # unquoted on purpose: the namespace value is a glob pattern
+    *) return 1 ;;
+  esac
+}
+
 # The fixture inventory is DERIVED from the fixtures directory itself (CRITIC-BOOTSTRAP-R5 finding 1):
 # every *.sh here except this library is a fixture, and tools/check.sh runs exactly this list. There is
 # no hand-maintained second copy, so a new fixture file registers itself the moment it lands here and
@@ -81,8 +102,34 @@ fixture_names() {  # no args. Fixture names = fixtures/*.sh minus this library, 
 
 FIXTURE_NAMES="$(fixture_names)"
 
+unrecognised_files() {  # no args. Files under fixtures/ the derived *.sh inventory cannot run (finding 1):
+  # a fixture-shaped file must either be in the inventory or be named by the caller as deliberately not run.
+  local d f rel
+  d="$(fixtures_dir)" || { echo "cannot locate the fixtures directory" >&2; return 1; }
+  while IFS= read -r f; do
+    rel="${f#"$d"/}"
+    case "$rel" in
+      fixture_lib.sh) continue ;;
+      */*) echo "fixture in a subdirectory (the *.sh inventory is not recursive) - found, NOT run: $rel" ;;
+      *.sh) continue ;;
+      *) echo "fixture-shaped file with the wrong extension - found, NOT run: $rel" ;;
+    esac
+  done < <(find "$d" -mindepth 1 ! -type d | sort)
+}
+
 scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and SCRATCH_PARENT (its parent).
   local name="$1" stale
+  # Degenerate inputs are refused before anything is created or swept (TOOLS-GATE2 findings 2-3): an
+  # empty or malformed name would make SCRATCH_PARENT the shared root itself, whose sweep wipes every
+  # sibling; a root outside the declared namespace would put the sweep inside foreign content.
+  if ! fixture_name_ok "$name"; then
+    echo "  FAIL refusing scratch_make with empty or malformed fixture name: '$name' (its parent would not be a fixture scratch parent)"
+    return 1
+  fi
+  if ! scratch_root_ok "$SCRATCH_ROOT"; then
+    echo "  FAIL $name: scratch root outside the declared ${SCRATCH_NAMESPACE} namespace: $SCRATCH_ROOT"
+    return 1
+  fi
   SCRATCH_PARENT="$SCRATCH_ROOT/$name"
   if ! mkdir -p "$SCRATCH_PARENT"; then
     echo "  FAIL cannot create scratch parent $SCRATCH_PARENT"
@@ -98,7 +145,10 @@ scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and 
   # stage in tools/check.sh still fails on them.
   stale="$(find "$SCRATCH_PARENT" -mindepth 1 -maxdepth 1 -print 2>/dev/null)"
   if [ -n "$stale" ]; then
-    rm -rf -- "$SCRATCH_PARENT"/* || echo "  FAIL could not sweep stale entries under $SCRATCH_PARENT"
+    if ! rm -rf -- "$SCRATCH_PARENT"/*; then
+      echo "  FAIL could not sweep stale entries under $SCRATCH_PARENT - a failed sweep must fail the fixture, not merely be printed"
+      return 1
+    fi
     echo "  swept $(printf '%s\n' "$stale" | grep -c .) stale entr(y|ies) under $SCRATCH_PARENT"
   fi
   TMP="$(mktemp -d "$SCRATCH_PARENT/XXXXXX")"

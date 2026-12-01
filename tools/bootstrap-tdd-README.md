@@ -272,3 +272,16 @@ scans the rest of the line).
   is blanked out first and the rest of the line is still scanned, so a run id travelling with a genuine
   foreign reference is caught.
 Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
+
+## TOOLS-GATE2 guard rails (CRITIC-TOOLS-GATE1 follow-ups, all four closed)
+
+- Inventory completeness: a dedicated stage names every file under `fixtures/` that the derived `*.sh`
+  inventory cannot run (wrong extension, or hidden in a subdirectory) and fails the gate until the file
+  is renamed, moved or deleted. Nothing fixture-shaped sits unrecognised.
+- Scratch namespace: the scratch root must be a directory named `_scratch_boot*`. `scratch_make` refuses
+  a root outside that namespace, naming the fixture and the root, so a fixture that overrides its own
+  scratch root can no longer hide debris from the leftover stage or put foreign directories in reach.
+- Sweep blast radius: `scratch_make` refuses an empty or malformed fixture name (`fixture_name_ok`) before
+  creating or sweeping anything, so the sweep target is always strictly one fixture's own parent.
+- Sweep failure fails the stage: a sweep that cannot complete makes `scratch_make` return 1 (the fixture
+  exits 1, the stage prints its non-zero code) instead of only printing FAIL.

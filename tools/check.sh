@@ -66,13 +66,13 @@ no_foreign_names() {  # nothing this tool ships may bake in another project's da
 
 no_scratch_leftovers() {  # fixtures own their scratch trees and must remove them, parents included
   local leftovers
-  leftovers="$(ls -d "$(dirname "$SCRATCH_ROOT")"/_scratch_boot* 2>/dev/null)"
+  leftovers="$(ls -d "$(dirname "$SCRATCH_ROOT")"/${SCRATCH_NAMESPACE} 2>/dev/null)"
   if [ -n "$leftovers" ]; then
     echo "  LEFTOVER scratch trees (a fixture failed to remove its own directory):"
     printf '    %s\n' $leftovers
     return 1
   fi
-  echo "  clean: no scratch tree left under $(dirname "$SCRATCH_ROOT")/_scratch_boot*"
+  echo "  clean: no scratch tree left under $(dirname "$SCRATCH_ROOT")/${SCRATCH_NAMESPACE}"
   echo "    (expected root $SCRATCH_ROOT plus one parent per fixture: $FIXTURE_NAMES)"
   return 0
 }
@@ -93,7 +93,22 @@ run_fixtures() {  # run every fixture, driven by the ONE inventory in fixtures/f
   return 0
 }
 
+inventory_covers_fixtures() {  # nothing under fixtures/ may sit unrecognised (TOOLS-GATE2 finding 1):
+  # every file there is either a fixture that runs, the library, or named here as deliberately not run.
+  local bad rc=0
+  bad="$(unrecognised_files)" || rc=1
+  if [ -n "$bad" ]; then
+    echo "  FAIL unrecognised files under fixtures/ - named here, deliberately NOT run:"
+    while IFS= read -r line; do [ -n "$line" ] && echo "    $line"; done <<< "$bad"
+    rc=1
+  else
+    echo "  every file under fixtures/ is the library or a top-level *.sh fixture"
+  fi
+  return $rc
+}
+
 run_stage "bash -n (tools + fixtures)" syntax_all
+run_stage "fixture inventory covers every file in fixtures/" inventory_covers_fixtures
 run_stage "no foreign project names" no_foreign_names
 run_fixtures
 run_stage "no fixture scratch left behind" no_scratch_leftovers
