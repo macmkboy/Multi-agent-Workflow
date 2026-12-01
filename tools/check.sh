@@ -133,12 +133,15 @@ inventory_covers_fixtures() {  # nothing under fixtures/ may sit unrecognised (T
 
 run_stage "bash -n (tools + fixtures)" syntax_all
 run_stage "fixture inventory covers every file in fixtures/" inventory_covers_fixtures
-# Bounded readiness retry (TOOLS-GATE3 finding 2, CRITIC-TOOLS-GATE2 row 15). pg-local.sh's own `ensure`
-# starts the postmaster and then waits a FIXED sleep 4 before ONE port_alive probe, so on a genuinely cold
-# cluster the port can answer too late and ensure exits 1 printing "PG FAILED". This unit may not edit
-# pg-local.sh, so the gate retries the documented keepalive entry point a FIXED number of times with a
-# stated per-attempt timeout, then confirms readiness with `status` rather than trusting ensure's message.
-# Nothing here is unbounded, and a cluster that still cannot come up stays a NAMED failure of this stage.
+# Bounded warm retry, kept as defense-in-depth (TOOLS-GATE3 finding 2, CRITIC-TOOLS-GATE2 row 15).
+# ROOT CAUSE NOW FIXED IN pg-local.sh (TOOLS-GATE4, CRITIC-TOOLS-GATE3 finding 1): its `ensure` no longer
+# sleeps a fixed 4 s and probes once - it polls port_alive every PG_READY_POLL_S=0.5 s up to
+# PG_READY_TIMEOUT_S=60 s, returning as soon as the port answers and printing a named "PG FAILED" only when
+# that bound is exhausted. That bound sits BELOW this stage's 90 s per-attempt timeout on purpose, so
+# ensure always reaches its own named failure before the gate can kill it. The retry below still stands:
+# a cluster that cannot come up within its own bound is retried a FIXED number of times and then confirmed
+# with `status` rather than trusting ensure's message. Nothing here is unbounded, and a cluster that still
+# cannot come up stays a NAMED failure of this stage.
 WARM_MAX_ATTEMPTS=4
 WARM_TIMEOUT_S=90
 WARM_RETRY_SLEEP_S=10

@@ -6,7 +6,7 @@
 #
 #   status  : is it up?
 #   init    : build shim + initdb cluster (idempotent)
-#   ensure  : init if needed, start if down, create scratch role/db  <- keepalive entry point
+#   ensure  : init if needed, start if down, poll readiness (bounded), create scratch role/db  <- keepalive entry point
 #   run     : run the postmaster in the foreground (use with a persistent background task)
 #   stop    : stop the cluster
 #   dsn     : print the standard scratch DSN
@@ -20,6 +20,12 @@ ROOT=/workspace/.tools/sysvshm
 PGDATA=/workspace/.local/pgdata
 PGBIN=/usr/lib/postgresql/18/bin
 PGPORT=5433
+# Bounded readiness (TOOLS-GATE4, CRITIC-TOOLS-GATE3 finding 1): readiness is POLLED, never guessed by a
+# fixed sleep. The poll bound sits below tools/check.sh's 90 s per-attempt warm timeout on purpose, so a
+# cluster that never comes up always reaches this script's own NAMED failure before the gate kills it.
+# Both knobs are env-overridable (stdlib-only) so the poll can be tested without touching the scratch cluster.
+PG_READY_TIMEOUT_S="${PG_READY_TIMEOUT_S:-60}"
+PG_READY_POLL_S="${PG_READY_POLL_S:-0.5}"
 export LD_PRELOAD="$ROOT/shim.so"
 
 port_alive() {
@@ -28,6 +34,17 @@ try:
     socket.create_connection(('127.0.0.1',$PGPORT),3).close()
 except OSError:
     sys.exit(1)" 2>/dev/null
+}
+
+wait_for_ready() {  # bounded readiness poll: probe every PG_READY_POLL_S until PG_READY_TIMEOUT_S is spent.
+  # Returns 0 THE MOMENT the port answers (an already-up cluster costs one probe, no sleep), and 1 only
+  # when the stated bound is exhausted. Never an unbounded wait, never a busy loop.
+  local deadline=$(( SECONDS + PG_READY_TIMEOUT_S ))
+  while ! port_alive; do
+    if [ "$SECONDS" -ge "$deadline" ]; then return 1; fi
+    sleep "$PG_READY_POLL_S"
+  done
+  return 0
 }
 
 build_shim() {
@@ -55,7 +72,8 @@ start_detached() {
     -c listen_addresses=127.0.0.1 -c dynamic_shared_memory_type=sysv \
     -c max_wal_senders=0 -c max_parallel_workers=0 -c shared_buffers=32MB \
     >> "$PGDATA/pg.log" 2>&1 &
-  sleep 4
+  # No fixed sleep here (TOOLS-GATE4): launching is this function's only job. Readiness is polled once,
+  # with a stated bound, by wait_for_ready in the ensure path.
 }
 
 case "${1:-status}" in
@@ -66,7 +84,13 @@ case "${1:-status}" in
   ensure)
     build_shim && init_cluster
     port_alive || start_detached
-    if port_alive; then ensure_db; echo "PG UP 127.0.0.1:$PGPORT"; else echo "PG FAILED"; exit 1; fi ;;
+    # TOOLS-GATE4: the fixed sleep 4 + single probe is replaced by the bounded poll. Already-up costs one
+    # probe (no sleep); a starting cluster is re-probed every PG_READY_POLL_S up to PG_READY_TIMEOUT_S.
+    if wait_for_ready; then
+      ensure_db; echo "PG UP 127.0.0.1:$PGPORT"
+    else
+      echo "PG FAILED: 127.0.0.1:$PGPORT never answered within ${PG_READY_TIMEOUT_S}s (see $PGDATA/pg.log)"; exit 1
+    fi ;;
   run)
     build_shim && init_cluster
     exec runuser -u pgtest -- "$PGBIN/postgres" -D "$PGDATA" -p "$PGPORT" \
