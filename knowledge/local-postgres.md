@@ -16,8 +16,24 @@ shim, cross-process shm + semaphore acquisition work.
 
 ## Durable paths (never /tmp — it is wiped between sessions)
 - shim: `/workspace/.tools/sysvshm/shim.c` → `shim.so` (gcc `-shared -fPIC -O2`)
+- crash-recovery helper: `/workspace/.tools/sysvshm/pg-shm-reap.c` → `pg-shm-reap` (the `shmctl(IPC_RMID)`
+  replacement for `ipcrm`, which cannot work here because the kernel shm syscalls are ENOSYS; built by
+  `pg-local.sh`'s `build_reap_helper` on demand)
 - cluster data: `/workspace/.local/pgdata`
 - control script: `/workspace/multiagent/tools/pg-local.sh`
+
+## Crash recovery (PG-LOCAL-RECOVER)
+`ensure` runs an idempotent pre-flight before its wait/provision flow. If the previous postmaster was
+unclean-killed, it removes the stale `postmaster.pid` (only when the recorded pid is dead AND no live
+`postgres -D $PGDATA` exists) and frees the orphaned SysV segment(s) of **$PGDATA's own keys only** — the key
+recorded on line 7 of the pidfile (PG18 records `"<key> <dsm-id>"` there) and the deterministically computed
+IPCKey of the data-dir path (needed when the pidfile itself is gone). Freeing goes through the shim
+(`LD_PRELOAD`), since `ipcrm` is unimplemented here. A segment owned by a live process (the shim's natt is
+never decremented when an attacher dies, so natt alone is not evidence) is HELD, never removed; if the orphan
+cannot be freed, `ensure` names the exact manual command. After a SIGKILLed postmaster this was verified
+end-to-end: one `ensure` cleared the pidfile, reaped the orphan, restarted, reached accepting, and provisioned
+`clinic`/`clinic_test` with no manual step. A leaked main-block segment of a key Postgres does not reuse does
+not block startup and is deliberately left alone (the reaper is strictly $PGDATA-keyed).
 
 ## Using it
 ```bash
