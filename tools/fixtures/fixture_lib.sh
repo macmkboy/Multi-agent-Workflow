@@ -87,13 +87,19 @@ fixture_name_ok() {  # one arg: candidate fixture name. Refuses empty names and 
 # Exact-path containment, not a basename pattern (TOOLS-GATE3 finding 1, CRITIC-TOOLS-GATE2 finding 1):
 # validating only basename "$root" let a fixture re-root its scratch into ANY other directory whose name
 # still matched the namespace (e.g. /tmp/anything/_scratch_boot_p), sweep inside it, and leave debris that
-# the leftover stage - which globs only the gate's own scratch parent - could never see. A root is now
-# accepted only if it is the declared root or a descendant of it, sits directly inside SCRATCH_PARENT_DIR,
-# and still matches the namespace so the leftover glob can find it. Re-rooting is refused.
-scratch_root_ok() {  # one arg: scratch root.
+# the leftover stage - which globs only the gate's own scratch parent - could never see.
+# What is accepted, stated precisely (TOOLS-GATE5): EXACTLY the declared root, nothing deeper. The wording
+# here used to claim "the declared root or a descendant of it" while the SCRATCH_PARENT_DIR rule below already
+# rejected every deeper path - a descendant of a root that itself sits directly inside SCRATCH_PARENT_DIR
+# matches "$SCRATCH_PARENT_DIR"/*/* - so that branch was dead code promising a containment the guard did not
+# implement. What scratch_make actually creates is this root plus one fixture parent under it plus that
+# parent's mktemp dir; containment of the directories actually created is enforced physically by
+# scratch_declared_location, not by this string rule. Strings are this function's only job; refusing a
+# symlinked path is scratch_symlink_free's.
+scratch_root_ok() {  # one arg: scratch root path, as a string.
   local root="$1"
   case "$root" in
-    "$SCRATCH_ROOT_DECLARED"|"$SCRATCH_ROOT_DECLARED"/*) : ;;
+    "$SCRATCH_ROOT_DECLARED") : ;;
     *) return 1 ;;
   esac
   case "$root" in
@@ -105,6 +111,58 @@ scratch_root_ok() {  # one arg: scratch root.
     ${SCRATCH_NAMESPACE}) return 0 ;;  # unquoted on purpose: the namespace value is a glob pattern
     *) return 1 ;;
   esac
+}
+
+# Symlink containment (CRITIC-TOOLS-GATE3 finding 2 - the guard the gate owed forward; closed by TOOLS-GATE5).
+# scratch_root_ok is a string rule, so a SYMLINK named like the namespace used to pass it: plant
+# /workspace/_scratch_boot_evil -> /somewhere/else and mkdir, mktemp and the stale sweep all acted on
+# /somewhere/else while the gate believed the scratch sat inside SCRATCH_PARENT_DIR. No scratch path is
+# followed or resolved any more. A scratch root, a fixture's scratch child, or any directory component above
+# them that is a symlink is a NAMED refusal, raised before anything is created.
+scratch_symlink_free() {  # one arg: absolute scratch path. Named refusal if it, or any component above it, is a symlink.
+  local p="$1"
+  case "$p" in
+    /*) : ;;
+    *) echo "  REFUSED: scratch path '$p' is not absolute - containment against $SCRATCH_PARENT_DIR cannot be checked"; return 1 ;;
+  esac
+  while [ "$p" != "/" ]; do
+    if [ -L "$p" ]; then
+      echo "  REFUSED: $p is a symlink to $(readlink "$p" 2>/dev/null) - fixture scratch is never created through a symlink: what would be created there lives outside $SCRATCH_PARENT_DIR, and mkdir, mktemp and the stale sweep would each act on that target instead of on fixture scratch"
+      return 1
+    fi
+    p="$(dirname "$p")"
+  done
+  return 0
+}
+
+# Where a directory ACTUALLY is, asked of the filesystem rather than read off the string (TOOLS-GATE5).
+# pwd -P resolves every component, so a declared path that passes through a symlink reports a different
+# physical location and is refused even if a link appeared between the -L walk and the mkdir.
+scratch_declared_location() {  # two args: created directory, the directory it must sit directly inside.
+  local p="$1" inside="$2" phys
+  phys="$(cd "$p" 2>/dev/null && pwd -P)"
+  if [ -z "$phys" ]; then
+    echo "  REFUSED: cannot resolve the physical location of $p - its containment cannot be proven"
+    return 1
+  fi
+  if [ "$phys" != "$p" ]; then
+    echo "  REFUSED: $p resolves to $phys - the declared path passes through a symlink, so what exists is not where it was declared"
+    return 1
+  fi
+  if [ "$(dirname "$phys")" != "$inside" ]; then
+    echo "  REFUSED: $p sits directly inside $(dirname "$phys"), not directly inside $inside - scratch is created one level under its declared parent and nowhere else"
+    return 1
+  fi
+  return 0
+}
+
+# Undo only what scratch_make created in the call that just failed, so a refusal never leaves debris:
+# rmdir removes an empty directory and refuses a symlink and a non-empty one, so it can neither delete a
+# link's target nor anything it did not create.
+scratch_make_rollback() {  # no args.
+  if [ -n "${SCRATCH_PARENT:-}" ] && [ -d "$SCRATCH_PARENT" ] && [ ! -L "$SCRATCH_PARENT" ]; then rmdir "$SCRATCH_PARENT" 2>/dev/null; fi
+  if [ -n "${SCRATCH_ROOT:-}" ] && [ -d "$SCRATCH_ROOT" ] && [ ! -L "$SCRATCH_ROOT" ]; then rmdir "$SCRATCH_ROOT" 2>/dev/null; fi
+  return 0
 }
 
 # The fixture inventory is DERIVED from the fixtures directory itself (CRITIC-BOOTSTRAP-R5 finding 1):
@@ -187,7 +245,7 @@ fixture_shape_ok() {  # one arg: fixture path. Named failure for a fixture that 
 }
 
 scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and SCRATCH_PARENT (its parent).
-  local name="$1" stale
+  local name="$1" stale links link links_found=0
   # Degenerate inputs are refused before anything is created or swept (TOOLS-GATE2 findings 2-3): an
   # empty or malformed name would make SCRATCH_PARENT the shared root itself, whose sweep wipes every
   # sibling; a root outside the declared namespace would put the sweep inside foreign content.
@@ -196,12 +254,36 @@ scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and 
     return 1
   fi
   if ! scratch_root_ok "$SCRATCH_ROOT"; then
-    echo "  FAIL $name: scratch root $SCRATCH_ROOT is refused - it must be the declared root $SCRATCH_ROOT_DECLARED (or a descendant of it), directly inside $SCRATCH_PARENT_DIR, named ${SCRATCH_NAMESPACE}; re-rooting scratch into another directory is not allowed"
+    echo "  FAIL $name: scratch root $SCRATCH_ROOT is refused - it must be exactly the declared root $SCRATCH_ROOT_DECLARED, directly inside $SCRATCH_PARENT_DIR, named ${SCRATCH_NAMESPACE}; re-rooting scratch into another directory, or deeper than the declared root, is not allowed"
+    return 1
+  fi
+  # Both levels are then asked of the filesystem, not of the string: neither the root nor any component
+  # above it may be a symlink, and the root must physically sit directly inside the declared parent.
+  if ! scratch_symlink_free "$SCRATCH_ROOT"; then return 1; fi
+  if ! mkdir -p "$SCRATCH_ROOT"; then
+    echo "  FAIL cannot create scratch root $SCRATCH_ROOT"
+    return 1
+  fi
+  if ! scratch_declared_location "$SCRATCH_ROOT" "$SCRATCH_PARENT_DIR"; then
+    scratch_make_rollback
     return 1
   fi
   SCRATCH_PARENT="$SCRATCH_ROOT/$name"
+  # The fixture's own scratch child is checked the same way before it is created (TOOLS-GATE5, the planted
+  # symlink case): a link at $SCRATCH_ROOT/$name aimed elsewhere made `mkdir -p` succeed without creating
+  # anything, so TMP, every write and the stale sweep landed inside the link's target - scratch, and
+  # deletion, outside the declared parent. Nothing is created through a link any more.
+  if ! scratch_symlink_free "$SCRATCH_PARENT"; then
+    scratch_make_rollback
+    return 1
+  fi
   if ! mkdir -p "$SCRATCH_PARENT"; then
     echo "  FAIL cannot create scratch parent $SCRATCH_PARENT"
+    scratch_make_rollback
+    return 1
+  fi
+  if ! scratch_declared_location "$SCRATCH_PARENT" "$SCRATCH_ROOT"; then
+    scratch_make_rollback
     return 1
   fi
   # Abnormal-exit recovery (gate 12, CRITIC-BOOTSTRAP-R5 finding 2): a fixture killed mid-run (SIGKILL,
@@ -212,6 +294,21 @@ scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and 
   # scratch_remove already owns and rmdirs - so no user content can be in it by contract. Leftovers at
   # the PARENT level (an unexpected /workspace/_scratch_boot* tree) are never swept here; the leftover
   # stage in tools/check.sh still fails on them.
+  # A symlink inside the parent is not leftover scratch, it is a redirection (TOOLS-GATE5): name it, remove
+  # the LINK only - rm never follows a symlink operand, so the target is neither entered, swept, nor deleted -
+  # then sweep everything else so the refusal leaves no debris, and fail the fixture rather than run through it.
+  links="$(find "$SCRATCH_PARENT" -mindepth 1 -maxdepth 1 -type l -print 2>/dev/null)"
+  if [ -n "$links" ]; then
+    while IFS= read -r link; do
+      [ -n "$link" ] || continue
+      echo "  REFUSED: $link is a symlink to $(readlink "$link" 2>/dev/null) inside scratch parent $SCRATCH_PARENT - the stale sweep never runs through a symlink; the link itself is removed and its target is left untouched"
+      if ! rm -f -- "$link"; then
+        echo "  FAIL could not remove the symlinked child $link"
+        return 1
+      fi
+      links_found=1
+    done <<< "$links"
+  fi
   stale="$(find "$SCRATCH_PARENT" -mindepth 1 -maxdepth 1 -print 2>/dev/null)"
   if [ -n "$stale" ]; then
     if ! rm -rf -- "$SCRATCH_PARENT"/*; then
@@ -219,6 +316,11 @@ scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and 
       return 1
     fi
     echo "  swept $(printf '%s\n' "$stale" | grep -c .) stale entr(y|ies) under $SCRATCH_PARENT"
+  fi
+  if [ "$links_found" -eq 1 ]; then
+    echo "  FAIL $name: a symlinked child of its scratch parent is a refused condition, so this fixture did not run"
+    scratch_make_rollback
+    return 1
   fi
   TMP="$(mktemp -d "$SCRATCH_PARENT/XXXXXX")"
   if [ -z "$TMP" ] || [ ! -d "$TMP" ]; then

@@ -72,14 +72,32 @@ refuse_fixture() {  # one arg: fixture path already named by fixture_shape_ok. A
 no_scratch_leftovers() {  # fixtures own their scratch trees and must remove them, parents included.
   # Two scans, both derived from the ONE declared root (TOOLS-GATE3 finding 1): the contents of the
   # declared scratch root, and every ${SCRATCH_NAMESPACE} sibling in the scratch parent. Because
-  # scratch_root_ok no longer allows a fixture to re-root elsewhere, debris cannot hide from this stage.
-  local inside siblings
+  # scratch_root_ok no longer allows a fixture to re-root elsewhere, and scratch_symlink_free refuses a
+  # symlinked scratch path before anything is created (TOOLS-GATE5), debris can neither be re-rooted away
+  # nor parked behind a link. What is new here is that this stage refuses to scan *through* one either: a
+  # scratch root that is a link is named as a link, so the gate never reports the contents of a directory
+  # that is not actually inside $SCRATCH_PARENT_DIR.
+  local inside siblings entry
+  if [ -L "$SCRATCH_ROOT" ]; then
+    echo "  LEFTOVER scratch trees (a fixture failed to remove its own directory):"
+    echo "    $SCRATCH_ROOT is a SYMLINK to $(readlink "$SCRATCH_ROOT" 2>/dev/null) - a scratch root must be a real directory directly inside $SCRATCH_PARENT_DIR, and this stage does not list through a link"
+    return 1
+  fi
   inside="$(ls -A "$SCRATCH_ROOT" 2>/dev/null)"
   siblings="$(ls -d "$SCRATCH_PARENT_DIR"/${SCRATCH_NAMESPACE} 2>/dev/null)"
   if [ -n "$inside" ] || [ -n "$siblings" ]; then
     echo "  LEFTOVER scratch trees (a fixture failed to remove its own directory):"
     if [ -n "$inside" ]; then printf '    inside %s: %s\n' "$SCRATCH_ROOT" "$inside"; fi
-    if [ -n "$siblings" ]; then printf '    %s\n' "$siblings"; fi
+    if [ -n "$siblings" ]; then
+      while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        if [ -L "$entry" ]; then
+          printf '    %s is a SYMLINK to %s\n' "$entry" "$(readlink "$entry" 2>/dev/null)"
+        else
+          printf '    %s\n' "$entry"
+        fi
+      done <<< "$siblings"
+    fi
     return 1
   fi
   echo "  clean: nothing left inside $SCRATCH_ROOT and no ${SCRATCH_NAMESPACE} tree in $SCRATCH_PARENT_DIR"
