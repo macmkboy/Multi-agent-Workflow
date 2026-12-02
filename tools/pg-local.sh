@@ -7,14 +7,19 @@
 #   status  : is the cluster ACCEPTING connections? (pg_isready - not merely a listening port)
 #   init    : build shim + initdb cluster (idempotent)
 #   ensure  : clear stale crash state (postmaster.pid + $PGDATA's orphaned SysV segment, and ONLY after proving
-#             that no live postmaster serves $PGDATA - the shim's natt is never evidence, see the reaper below)
+#             that no live postmaster serves $PGDATA - the shim's natt is never evidence, see the reaper below),
+#             then DRAIN every other orphan entry no live postmaster claims (SHIM-F1/F6: a crash-prone scratch
+#             cluster otherwise fills the shim's 64-slot table and the next start fails "No space left on device")
 #             if the last postmaster was unclean-killed, init if needed, start if down, wait for ACCEPTING
 #             (bounded), then create the scratch role/db and name any provisioning failure  <- keepalive entry
 #   run     : run the postmaster in the foreground (use with a persistent background task)
 #   stop    : stop the cluster
 #   reap-shm: <key> [segment-id] - free one orphaned SysV segment of THIS data dir by hand, under exactly the
 #             same live-owner proof, so it is safe to run while the cluster is up (it refuses rather than removes)
-#   shm-list: print the shim's segment table (key id size natt) read-only - what the manual path needs
+#   shm-list: print the shim's segment table (key id size natt, plus dup-ids count) read-only - what the manual
+#             path needs
+#   reclaim-shm: drain the whole table of entries no live postmaster claims (same proof as ensure's drain), so a
+#             crash can no longer exhaust the 64 slots; ambiguous-id entries are always skipped
 #   dsn     : print the standard scratch DSN
 #   sql     : run SQL against the scratch database
 #
@@ -164,8 +169,406 @@ fail() {  # one arg: the reason. Every failure of this script is named the same 
   exit 1
 }
 
+# build_shim (SHIM-F1 / CRITIC-PG-LOCAL-RECOVER2 finding 2): the CANONICAL SysV shim source is the heredoc below -
+# it is the only copy of the shim in the repo, and the durable $ROOT/shim.c is materialised FROM it. Before this
+# unit the shim lived only as a durable file outside the repo, so a wiped /workspace/.tools tree silently restored
+# the pre-fix algorithm (id counting, counter reset on load) no matter how correct pg-local.sh and the reaper were.
+# Same stamp rule as build_reap_helper: rewrite the durable copy when it is missing or older than this script, then
+# compile shim.so whenever the binary is older than the durable source or than this script - a binary older than the
+# text that generates it is a silent divergence between what is shipped and what runs. gcc only, no new dependency.
 build_shim() {
-  [ -f "$ROOT/shim.so" ] || gcc -shared -fPIC -O2 -o "$ROOT/shim.so" "$ROOT/shim.c"
+  local src="$ROOT/shim.c" bin="$ROOT/shim.so" self="${BASH_SOURCE[0]}"
+  mkdir -p "$ROOT" || fail "cannot create $ROOT (the shim source and shim.so live there)"
+  if [ -f "$bin" ] && [ -f "$src" ] && [ ! "$src" -nt "$bin" ] && [ ! "$self" -nt "$src" ]; then
+    return 0
+  fi
+  if [ ! -f "$src" ] || [ "$self" -nt "$src" ]; then   # durable copy missing, or the script that embeds it is newer
+    cat > "$src" <<'PG_SHIM_C_EOF'
+/*
+ * SysV IPC shim for proot/Android containers where shmget/semget return ENOSYS.
+ * File-backed segments under /tmp/sysvshm with a process-shared meta region so
+ * state survives across fork/exec (verified pattern from the 2026-11-25 W5B run).
+ * Loaded only via LD_PRELOAD into the disposable test cluster; not project code.
+ *
+ * THE CANONICAL COPY OF THIS SOURCE IS THE HEREDOC IN tools/pg-local.sh build_shim(): the durable
+ * /workspace/.tools/sysvshm/shim.c is regenerated from it whenever the script is newer than the file, and
+ * shim.so is recompiled from whichever is newer (CRITIC-PG-LOCAL-RECOVER2 finding 2 - the shim was the one
+ * shipped component with no copy in the repo, so a wiped .tools tree silently restored the old algorithm).
+ *
+ * SHIM-F1 (CRITIC-PG-LOCAL-RECOVER2 finding 1): ids are ALLOCATED, not counted.
+ *   - alloc_free_id() returns the lowest id in [1, MAXIPC] that no used entry of that table holds, so an id is
+ *     never re-issued while the entry that owns it is live. Ids stay unique per table, and because a used entry
+ *     can hold only one id, running out of ids means exactly the same thing as running out of slots (ENOSPC).
+ *   - meta() seeds the counters only for a genuinely empty or zeroed table. The old rule - reset to 1 whenever a
+ *     loaded counter passed MAXIPC - is what put two live entries on one id (measured: id 2 twice), and since
+ *     removal is by id, that let one unlink destroy a segment another entry owned.
+ *   - shmctl()/semctl() IPC_RMID refuse with EBUSY and a named SHIM REFUSED line when the id is claimed by more
+ *     than one used entry (a hand-written or older-shim table): an ambiguous id never deletes a file that an
+ *     entry nobody examined still claims.
+ *   - shmdt() detaches the mapping it is given. shmat records (address, id, size) in a process-local table, so
+ *     the unmap gets its real length and natt is decremented on THAT entry only - never on the first entry that
+ *     happens to have natt > 0 (finding 5). An address this process never mapped decrements nothing.
+ * next_shm_id / next_sem_id are high-water bookkeeping only (the reaper's layout canary reads them); they are no
+ * longer the allocation source.
+ */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <string.h>
+#include <errno.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/file.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/sem.h>
+#include <time.h>
+
+#ifndef _SEM_SEMUN_UNDEFINED
+#define SEMUN_DEFINED_HERE 1
+#endif
+union semun {
+    int val;
+    struct semid_ds *buf;
+    unsigned short *array;
+    struct seminfo *__buf;
+};
+
+#define SHIM_DIR "/tmp/sysvshm"
+#define META_PATH "/tmp/sysvshm/.meta"
+#define MAXIPC 64
+#define META_SIZE 4096
+
+struct entry { int key; int id; unsigned size; short natt; short used; };
+struct meta {
+    int next_shm_id;
+    int next_sem_id;
+    struct entry shm[MAXIPC];
+    struct entry sem[MAXIPC];
+};
+
+static struct meta *M = NULL;
+static int meta_fd = -1;
+
+static int any_used(const struct entry *t) {
+    for (int i = 0; i < MAXIPC; i++) if (t[i].used) return 1;
+    return 0;
+}
+
+/* Every mapping THIS process made through shmat(), so shmdt() knows the id and the length it was given.
+   Process-local by design (the shim has no other way to answer "which segment is this address?"); it is not
+   shared state and it is never written to .meta. */
+struct attach_rec { void *addr; int id; size_t size; };
+static struct attach_rec ATTACH[MAXIPC];
+
+static struct meta *meta(void) {
+    if (M) return M;
+    mkdir(SHIM_DIR, 0777);
+    meta_fd = open(META_PATH, O_RDWR | O_CREAT, 0666);
+    if (meta_fd < 0) return NULL;
+    if (ftruncate(meta_fd, META_SIZE) < 0 && errno != 0) { /* size already ok is fine */ }
+    M = mmap(NULL, META_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, meta_fd, 0);
+    if (M == MAP_FAILED) { M = NULL; return NULL; }
+    if (M->next_shm_id <= 0 || (M->next_shm_id > MAXIPC && !any_used(M->shm))) {
+        /* Fresh (kernel-zeroed) meta, or a counter that ran past the table on an EMPTY table. A counter out of
+           range while entries are used is left exactly as it is: allocation no longer reads it, and rewriting it
+           is what re-issued live ids (F1). */
+        M->next_shm_id = 1;
+    }
+    if (M->next_sem_id <= 0 || (M->next_sem_id > MAXIPC && !any_used(M->sem))) {
+        M->next_sem_id = 1;
+    }
+    return M;
+}
+
+static void meta_lock(void)   { if (meta_fd >= 0) flock(meta_fd, LOCK_EX); }
+static void meta_unlock(void) { if (meta_fd >= 0) flock(meta_fd, LOCK_UN); }
+
+static char *segpath(int id) {
+    static char buf[128];
+    snprintf(buf, sizeof buf, "%s/seg.%d", SHIM_DIR, id);
+    return buf;
+}
+static char *sempath(int id) {
+    static char buf[128];
+    snprintf(buf, sizeof buf, "%s/sem.%d", SHIM_DIR, id);
+    return buf;
+}
+
+/* How many USED entries of this table claim this id. 0 = nobody, 1 = normal, >1 = the F1 state (an id that
+   cannot be resolved back to one entry, so nothing identified by it may be deleted). */
+static int count_used_with_id(const struct entry *t, int id) {
+    int n = 0;
+    for (int i = 0; i < MAXIPC; i++) if (t[i].used && t[i].id == id) n++;
+    return n;
+}
+
+/* Lowest id in [1, MAXIPC] that no used entry of this table holds; 0 when there is none. Called with the meta
+   lock held. Ids above MAXIPC can only exist in a table written by an older shim or by hand; they are never
+   issued here, and the scan still looks at them because a used entry holding one owns seg.<that id>.
+   Since every used entry holds exactly one id and ids here are unique, running out of ids is the same event as
+   running out of slots - the caller's ENOSPC. */
+static int alloc_free_id(const struct entry *t) {
+    for (int cand = 1; cand <= MAXIPC; cand++) {
+        int taken = 0;
+        for (int i = 0; i < MAXIPC; i++) if (t[i].used && t[i].id == cand) { taken = 1; break; }
+        if (!taken) return cand;
+    }
+    return 0;
+}
+
+/* Record this process's own mapping so a later shmdt(address) can attribute it. Returns 0 when recorded, -1 when
+   this process already holds MAXIPC mappings (the mapping is still valid; it simply cannot be attributed). */
+static int attach_record(void *addr, int id, size_t size) {
+    for (int i = 0; i < MAXIPC; i++)
+        if (ATTACH[i].addr == NULL) { ATTACH[i].addr = addr; ATTACH[i].id = id; ATTACH[i].size = size; return 0; }
+    return -1;
+}
+
+/* ---------- shared memory ---------- */
+
+int shmget(key_t key, size_t size, int perms) {
+    struct meta *m = meta();
+    if (!m) { errno = ENOSYS; return -1; }
+    meta_lock();
+    int found = -1;
+    for (int i = 0; i < MAXIPC; i++) {
+        struct entry *e = &m->shm[i];
+        if (e->used && e->key == (int)key) { found = e->id; break; }
+    }
+    if (found < 0) {
+        int slot = -1;
+        for (int i = 0; i < MAXIPC; i++) if (!m->shm[i].used) { slot = i; break; }
+        if (slot < 0) { meta_unlock(); errno = ENOSPC; return -1; }
+        int id = alloc_free_id(m->shm);          /* F1: never an id a used entry already holds */
+        if (id <= 0) { meta_unlock(); errno = ENOSPC; return -1; }
+        /* seg.<id> can survive as debris of an entry that no longer exists (a wiped table, or a removed entry whose
+           file outlived it). No used entry claims it, so this key takes it over - which is safe only because
+           alloc_free_id has already proved the id unclaimed. */
+        int fd = open(segpath(id), O_RDWR | O_CREAT, 0666);
+        if (fd < 0) { meta_unlock(); return -1; }
+        if (ftruncate(fd, (off_t)size) < 0) { close(fd); meta_unlock(); return -1; }
+        close(fd);
+        m->shm[slot] = (struct entry){ (int)key, id, (unsigned)size, 0, 1 };
+        if (m->next_shm_id <= id) m->next_shm_id = id + 1;   /* high-water mark only; never the allocation source */
+        found = id;
+    }
+    meta_unlock();
+    return found;
+}
+
+void *shmat(int shmid, const void *shmaddr, int flags) {
+    struct meta *m = meta();
+    if (!m) { errno = EINVAL; return (void *)-1; }
+    struct entry *e = NULL;
+    for (int i = 0; i < MAXIPC; i++) if (m->shm[i].used && m->shm[i].id == shmid) { e = &m->shm[i]; break; }
+    if (!e) { errno = EINVAL; return (void *)-1; }
+    size_t sz = e->size;
+    int fd = open(segpath(shmid), O_RDWR);
+    if (fd < 0) { errno = EINVAL; return (void *)-1; }
+    void *p = mmap(((flags & SHM_RND) && shmaddr) ? (void *)shmaddr : NULL, sz,
+                   PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE, fd, 0);
+    if (p == MAP_FAILED) p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) { errno = ENOMEM; return (void *)-1; }
+    /* natt is counted on THIS id, and only once the mapping exists, so a failed attach leaves no phantom count.
+       The address is recorded so shmdt() can unmap the real length and decrement the entry it belongs to. */
+    meta_lock();
+    struct entry *t = NULL;
+    for (int i = 0; i < MAXIPC; i++) if (m->shm[i].used && m->shm[i].id == shmid) { t = &m->shm[i]; break; }
+    if (t) t->natt++;
+    meta_unlock();
+    if (!t) {                                   /* removed under us: undo the mapping instead of leaking it */
+        munmap(p, sz);
+        errno = ENOENT;
+        return (void *)-1;
+    }
+    if (attach_record(p, shmid, sz) != 0)
+        fprintf(stderr, "SHIM ATTACH-UNTRACKED addr=%p id=%d (already %d mappings held; shmdt cannot attribute it)\n",
+                p, shmid, MAXIPC);
+    return p;
+}
+
+int shmdt(const void *shmaddr) {
+    struct meta *m = meta();
+    if (!m) return -1;
+    /* Attribute the address to the id THIS process mapped, so the decrement lands on that entry only - never on
+       the first entry that happens to carry natt > 0 (CRITIC-PG-LOCAL-RECOVER2 finding 5). An address this
+       process never mapped touches no entry at all. */
+    int slot = -1;
+    for (int i = 0; i < MAXIPC; i++) if (ATTACH[i].addr == (void *) shmaddr) { slot = i; break; }
+    if (slot < 0) {
+        fprintf(stderr, "SHIM SHMDT-UNATTRIBUTED addr=%p (never mapped here; no entry decremented)\n", (void *) shmaddr);
+        munmap((void *) shmaddr, 0);            /* length unknown, exactly as before */
+        return 0;
+    }
+    int id = ATTACH[slot].id;
+    size_t sz = ATTACH[slot].size;
+    ATTACH[slot].addr = NULL; ATTACH[slot].id = 0; ATTACH[slot].size = 0;
+    if (munmap((void *) shmaddr, sz) != 0)      /* real length, so the mapping is genuinely released */
+        fprintf(stderr, "SHIM SHMDT-UNMAPFAIL addr=%p id=%d %s\n", (void *) shmaddr, id, strerror(errno));
+    meta_lock();
+    for (int i = 0; i < MAXIPC; i++)
+        if (m->shm[i].used && m->shm[i].id == id && m->shm[i].natt > 0) { m->shm[i].natt--; break; }
+    meta_unlock();
+    return 0;   /* unchanged contract: shmdt never fails a caller over a mapping bookkeeping detail */
+}
+
+int shmctl(int shmid, int cmd, struct shmid_ds *buf) {
+    struct meta *m = meta();
+    if (!m) { errno = EINVAL; return -1; }
+    struct entry *e = NULL; int slot = -1;
+    for (int i = 0; i < MAXIPC; i++) if (m->shm[i].used && m->shm[i].id == shmid) { e = &m->shm[i]; slot = i; break; }
+    if (!e) { errno = EINVAL; return -1; }
+    if (cmd == IPC_STAT || cmd == IPC_SET) {
+        if (!buf) { errno = EFAULT; return -1; }
+        memset(buf, 0, sizeof *buf);
+        buf->shm_segsz = e->size;
+        buf->shm_nattch = e->natt;
+        buf->shm_perm.uid = 0; buf->shm_perm.gid = 0; buf->shm_perm.cuid = 0; buf->shm_perm.cgid = 0;
+        buf->shm_perm.mode = 0666;
+        return 0;
+    }
+    if (cmd == IPC_RMID) {
+        /* F1 guard: an id claimed by more than one used entry cannot be resolved back to one segment, and
+           seg.<id> is one file shared by all of them. Refuse rather than unlink a segment an entry nobody
+           examined still owns. Reachable only through a hand-written table or an older shim's ids. */
+        int holders = count_used_with_id(m->shm, shmid);
+        if (holders != 1) {
+            fprintf(stderr, "SHIM REFUSED IPC_RMID id=%d held-by=%d-used-entries (ambiguous id, nothing unlinked)\n",
+                    shmid, holders);
+            errno = EBUSY;
+            return -1;
+        }
+        unlink(segpath(shmid));
+        meta_lock(); e->used = 0; memset(e, 0, sizeof *e); meta_unlock();
+        (void)slot;
+        return 0;
+    }
+    errno = EINVAL; return -1;
+}
+
+/* ---------- semaphores ---------- */
+
+int semget(key_t key, int nsems, int perms) {
+    struct meta *m = meta();
+    if (!m) { errno = ENOSYS; return -1; }
+    meta_lock();
+    int found = -1;
+    for (int i = 0; i < MAXIPC; i++) {
+        struct entry *e = &m->sem[i];
+        if (e->used && e->key == (int)key) { found = e->id; break; }
+    }
+    if (found < 0) {
+        int slot = -1;
+        for (int i = 0; i < MAXIPC; i++) if (!m->sem[i].used) { slot = i; break; }
+        if (slot < 0) { meta_unlock(); errno = ENOSPC; return -1; }
+        int id = alloc_free_id(m->sem);          /* F1, same rule for the semaphore table */
+        if (id <= 0) { meta_unlock(); errno = ENOSPC; return -1; }
+        int fd = open(sempath(id), O_RDWR | O_CREAT, 0666);
+        if (fd < 0) { meta_unlock(); return -1; }
+        if (ftruncate(fd, (off_t)(nsems * 4)) < 0) { close(fd); meta_unlock(); return -1; }
+        close(fd);
+        m->sem[slot] = (struct entry){ (int)key, id, (unsigned)(nsems * 4), 0, 1 };
+        if (m->next_sem_id <= id) m->next_sem_id = id + 1;   /* high-water mark only */
+        found = id;
+    }
+    meta_unlock();
+    return found;
+}
+
+static unsigned *sem_attach(int semid) {
+    struct meta *m = meta();
+    if (!m) return NULL;
+    struct entry *e = NULL;
+    for (int i = 0; i < MAXIPC; i++) if (m->sem[i].used && m->sem[i].id == semid) { e = &m->sem[i]; break; }
+    if (!e) return NULL;
+    int fd = open(sempath(semid), O_RDWR);
+    if (fd < 0) return NULL;
+    void *p = mmap(NULL, e->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    return p == MAP_FAILED ? NULL : (unsigned *)p;
+}
+
+int semop(int semid, struct sembuf *sops, size_t nsops) {
+    unsigned *vals = sem_attach(semid);
+    if (!vals) { errno = EINVAL; return -1; }
+    for (size_t i = 0; i < nsops; i++) {
+        int n = sops[i].sem_num;
+        int op = sops[i].sem_op;
+        int nowait = (sops[i].sem_flg & IPC_NOWAIT) != 0;
+        unsigned *v = &vals[n];
+        if (op == 0) {
+            for (;;) {
+                unsigned cur = __atomic_load_n(v, __ATOMIC_SEQ_CST);
+                if (cur == 0) break;
+                if (nowait) { errno = EAGAIN; return -1; }
+                struct timespec ts = { 0, 2000000 };
+                nanosleep(&ts, NULL);
+            }
+        } else if (op > 0) {
+            __atomic_add_fetch(v, (unsigned)op, __ATOMIC_SEQ_CST);
+        } else {
+            for (;;) {
+                unsigned cur = __atomic_load_n(v, __ATOMIC_SEQ_CST);
+                if (cur >= (unsigned)(-op)) {
+                    if (__atomic_compare_exchange_n(v, &cur, cur - (unsigned)(-op), 0,
+                                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                        break;
+                    continue;
+                }
+                if (nowait) { errno = EAGAIN; return -1; }
+                struct timespec ts = { 0, 2000000 };
+                nanosleep(&ts, NULL);
+            }
+        }
+    }
+    return 0;
+}
+
+int semctl(int semid, int semnum, int cmd, ...) {
+    va_list ap; va_start(ap, cmd);
+    union semun arg = va_arg(ap, union semun);
+    va_end(ap);
+    struct meta *m = meta();
+    if (!m) { errno = EINVAL; return -1; }
+    struct entry *e = NULL;
+    for (int i = 0; i < MAXIPC; i++) if (m->sem[i].used && m->sem[i].id == semid) { e = &m->sem[i]; break; }
+    if (!e) { errno = EINVAL; return -1; }
+    if (cmd == IPC_RMID) {
+        int holders = count_used_with_id(m->sem, semid);   /* F1 guard, same rule as shmctl */
+        if (holders != 1) {
+            fprintf(stderr, "SHIM REFUSED IPC_RMID semid=%d held-by=%d-used-entries (ambiguous id, nothing unlinked)\n",
+                    semid, holders);
+            errno = EBUSY;
+            return -1;
+        }
+        unlink(sempath(semid));
+        meta_lock(); e->used = 0; memset(e, 0, sizeof *e); meta_unlock();
+        return 0;
+    }
+    unsigned *vals = sem_attach(semid);
+    if (!vals) { errno = EINVAL; return -1; }
+    if (cmd == GETVAL) return (int)__atomic_load_n(&vals[semnum], __ATOMIC_SEQ_CST);
+    if (cmd == SETVAL) { __atomic_store_n(&vals[semnum], (unsigned)arg.val, __ATOMIC_SEQ_CST); return 0; }
+    if (cmd == IPC_STAT) {
+        if (!arg.buf) { errno = EFAULT; return -1; }
+        memset(arg.buf, 0, sizeof *arg.buf);
+        arg.buf->sem_nsems = e->size / 4;
+        arg.buf->sem_perm.uid = 0; arg.buf->sem_perm.gid = 0;
+        arg.buf->sem_perm.mode = 0666;
+        return 0;
+    }
+    errno = EINVAL; return -1;
+}
+PG_SHIM_C_EOF
+    [ -s "$src" ] || fail "cannot write $src from the embedded shim source"
+  fi
+  gcc -shared -fPIC -O2 -o "$bin" "$src" \
+    || fail "cannot compile $bin from $src (gcc is already required for the SysV shim)"
 }
 
 # build_reap_helper (PG-LOCAL-RECOVER): compile the tiny shmctl(IPC_RMID) helper that replaces `ipcrm`, which
@@ -245,13 +648,15 @@ build_reap_helper() {
 #define MAXIPC 64
 #define META_SIZE 4096
 
-/* Mirror of the entry/meta layout in /workspace/.tools/sysvshm/shim.c. CRITIC-PG-LOCAL-RECOVER finding 6 is
- * right that this duplication is the weak point, so the mirror is validated at run time instead of trusted:
- * table_layout_ok() checks what a valid table must satisfy - a positive id counter, and every used entry
- * carrying a positive id and a non-zero size. An id counter ABOVE MAXIPC is deliberately NOT treated as a
- * foreign layout: next_shm_id is a monotonic id counter, not a slot index, so a long-lived table legitimately
- * passes MAXIPC (measured on this host: next_shm_id=66 with 21 entries in 64 slots), and shim.c then resets it
- * to 1 on the next load, which is why entry ids are not monotonic here. */
+/* Mirror of the entry/meta layout of the shim whose canonical source is the build_shim() heredoc above (it is
+ * materialised to /workspace/.tools/sysvshm/shim.c). CRITIC-PG-LOCAL-RECOVER finding 6 is right that this
+ * duplication is the weak point, so the mirror is validated at run time instead of trusted: table_layout_ok()
+ * checks what a valid table must satisfy - a positive id counter, and every used entry carrying a positive id and
+ * a non-zero size. An id counter ABOVE MAXIPC is still deliberately NOT treated as a foreign layout: a table
+ * built by the pre-SHIM-F1 shim legitimately passed MAXIPC (measured on this host: next_shm_id=66 with 21
+ * entries in 64 slots) and can keep such ids until they are reaped. What SHIM-F1 changed is that the counter is
+ * no longer the allocation source and is never reset while entries are used, so ids issued from now on are unique
+ * per table - which is what the ambiguity guards below rely on. */
 struct entry { int key; int id; unsigned size; short natt; short used; };
 struct meta {
     int next_shm_id;
@@ -277,10 +682,9 @@ static int table_layout_ok(const struct meta *m) {  /* 0 when the table cannot b
         if (m->shm[i].id <= 0 || m->shm[i].size == 0) return 0;
     }
     return 1;
-    /* Deliberately no upper bound on entry ids: shim.c meta() resets next_shm_id to 1 whenever it loads a
-     * table whose counter has passed MAXIPC, so ids are not monotonic across resets and an entry id above the
-     * current counter is normal here (measured: ids up to 65 with next_shm_id back to 7). Flagging that would
-     * be a false alarm, not a safety net. */
+    /* Deliberately no upper bound on entry ids: a table built by the pre-SHIM-F1 shim carries ids its counter
+     * passed (measured: ids up to 65), and those entries are reaped exactly like any other. Flagging that would
+     * be a false alarm, not a safety net. Ids issued by the fixed shim are always inside [1, MAXIPC]. */
 }
 
 static int seg_exists(int id) {
@@ -289,13 +693,24 @@ static int seg_exists(int id) {
     return access(path, F_OK) == 0;
 }
 
+/* How many USED entries claim this id, and (when exactly one) which key owns it. The shim names a segment file
+ * by id, so an id held by two used entries means seg.<id> belongs to both of them at once: nothing that removes
+ * by id can tell which one it is destroying. That is CRITIC-PG-LOCAL-RECOVER2 finding 1 - measured before the
+ * fix: reap of key 800001001 id=2 deleted the entry key=1587797046 id=2 as well, plus the file it owned. Every
+ * removal path below requires holders == 1 and that single holder to carry the key being reaped. */
+static int count_holders(const struct meta *m, int id) {
+    int n = 0;
+    for (int i = 0; i < MAXIPC; i++) if (m->shm[i].used && m->shm[i].id == id) n++;
+    return n;
+}
+
 /* The ONE live-owner witness, and why it is the only one that exists here (CRITIC-PG-LOCAL-RECOVER findings
  * 1, 3 and 5): the shim's natt is unusable (never decremented when an attacher dies, and decremented for an
  * ARBITRARY entry by shmdt), /proc/<pid>/maps does not expose the shim's mappings under proot, and the shim has
  * no PID registry - `pids.<id>` was documented but never written, so the claim is deleted rather than faked.
  * What is left is a postgres-family process whose cmdline serves THIS data dir. */
 static int comm_is_postgres(const char *dname) {  /* comm is the executable's basename: postgres, or postmaster (<=PG9 era) */
-    char path[256], comm[64];
+    char path[512], comm[64];   /* /proc/<d_name>/comm: d_name can be NAME_MAX (255) bytes, so 256 was too tight */
     snprintf(path, sizeof path, "/proc/%s/comm", dname);
     FILE *cf = fopen(path, "r");
     if (!cf) return 0;
@@ -311,7 +726,7 @@ static int comm_is_postgres(const char *dname) {  /* comm is the executable's ba
  * survives only for the postmaster - exactly the process that owns the cluster's main block. A postgres tree
  * serving a DIFFERENT data dir therefore neither blocks this reap nor is touched by it. */
 static int cmdline_serves_pgdata(const char *dname, const char *pgdata) {
-    char path[256], buf[4096];
+    char path[512], buf[4096];   /* /proc/<d_name>/cmdline: d_name can be NAME_MAX (255) bytes, so 256 was too tight */
     snprintf(path, sizeof path, "/proc/%s/cmdline", dname);
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
@@ -345,6 +760,81 @@ static int live_owner_present(const char *pgdata) {
     return live;
 }
 
+/* The data dir a live POSTMASTER names with -D, in either spelling. Like cmdline_serves_pgdata, but it reports
+ * the path instead of matching one: the reclaim pass needs to know about clusters it was not pointed at, because
+ * one shim table is shared by every cluster in the container. Children are already excluded - Postgres rewrites
+ * their process title, so only the postmaster still carries -D. */
+static int cmdline_pgdata_arg(const char *dname, char *out, size_t outsz) {
+    char path[512], buf[4096];   /* /proc/<d_name>/cmdline: d_name can be NAME_MAX (255) bytes, so 256 was too tight */
+    snprintf(path, sizeof path, "/proc/%s/cmdline", dname);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    for (ssize_t i = 0; i < n; ) {
+        const char *tok = buf + i;
+        i += (ssize_t) strlen(tok) + 1;
+        if (strcmp(tok, "-D") == 0) {
+            if (i >= n) return 0;                       /* -D with nothing after it: no claim resolvable */
+            snprintf(out, outsz, "%s", buf + i);
+            return 1;
+        }
+        if (strncmp(tok, "-D", 2) == 0 && tok[2] != '\0') {
+            snprintf(out, outsz, "%s", tok + 2);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* key + segment id a postmaster recorded for itself on postmaster.pid line 7 (the same line pg-local.sh copies
+ * into its keypair record). 0 when the pidfile is missing or unreadable: a live cluster whose claim cannot be
+ * resolved is treated as "do not remove anything", never as "no claim". */
+static int pidfile_key_id(const char *pgdata, int *key, int *id) {
+    char path[700], line[256];
+    snprintf(path, sizeof path, "%s/postmaster.pid", pgdata);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int ok = 0;
+    long k = 0, v = 0;
+    for (int i = 1; i <= 7 && fgets(line, sizeof line, f); i++)
+        if (i == 7 && sscanf(line, "%ld %ld", &k, &v) == 2 && k > 0 && v > 0) { *key = (int) k; *id = (int) v; ok = 1; }
+    fclose(f);
+    return ok;
+}
+
+struct live_claim { int key; int id; };
+
+/* Collect the (key, id) every live postmaster - THIS data dir's or any other's - holds, straight from its own
+ * pidfile. Returns the number of claims, -1 when /proc could not be read, and sets *unresolved when a live
+ * postmaster was found whose claim could not be read (pidfile gone, or more postmasters than the claim table).
+ * An unresolved live cluster means the reclaim pass has no safe answer: it removes nothing. */
+static int collect_live_claims(struct live_claim *out, int max, int *unresolved) {
+    DIR *proc = opendir("/proc");
+    if (!proc) return -1;
+    struct dirent *de;
+    int found = 0;
+    *unresolved = 0;
+    while ((de = readdir(proc)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        if (!comm_is_postgres(de->d_name)) continue;
+        char dpath[512];
+        if (!cmdline_pgdata_arg(de->d_name, dpath, sizeof dpath)) continue;   /* not a postmaster */
+        if (found >= max) { *unresolved = 1; break; }
+        if (!pidfile_key_id(dpath, &out[found].key, &out[found].id)) { *unresolved = 1; continue; }
+        found++;
+    }
+    closedir(proc);
+    return found;
+}
+
+static int claimed_live(const struct live_claim *claims, int n, int key, int id) {
+    for (int i = 0; i < n; i++) if (claims[i].key == key || claims[i].id == id) return 1;
+    return 0;
+}
+
 /* Clear the meta entry (under the shim's flock) and unlink the segment file. Returns 0 on success. */
 static int clear_entry(int fd, struct entry *e, int id) {
     char path[256];
@@ -356,6 +846,25 @@ static int clear_entry(int fd, struct entry *e, int id) {
     if (flock(fd, LOCK_EX) == 0) {
         memset(e, 0, sizeof *e);
         flock(fd, LOCK_UN);
+    }
+    return 0;
+}
+
+/* Re-resolve (key, id) under the flock, clear that entry, then unlink seg.<id>. The reclaim pass uses this
+ * instead of a remembered pointer: the table may have moved between candidate selection and removal. */
+static int clear_by_key_id(int fd, struct meta *m, int key, int id) {
+    if (flock(fd, LOCK_EX) != 0) {
+        fprintf(stderr, "PG-SHM-REAP CLEARFAIL key=%d id=%d flock=%s\n", key, id, strerror(errno));
+        return 1;
+    }
+    for (int i = 0; i < MAXIPC; i++)
+        if (m->shm[i].used && m->shm[i].key == key && m->shm[i].id == id) memset(&m->shm[i], 0, sizeof m->shm[i]);
+    flock(fd, LOCK_UN);
+    char path[256];
+    snprintf(path, sizeof path, "%s/seg.%d", SHIM_DIR, id);
+    if (unlink(path) != 0 && errno != ENOENT) {
+        fprintf(stderr, "PG-SHM-REAP RMIDFAIL key=%d id=%d unlink=%s\n", key, id, strerror(errno));
+        return 1;
     }
     return 0;
 }
@@ -384,16 +893,142 @@ static int list_table(void) {
         }
     }
     int table_ok = table_layout_ok(m);
+    int dup_ids = 0, dup_entries = 0;
+    for (int i = 0; i < MAXIPC; i++) {
+        if (!m->shm[i].used) continue;
+        if (count_holders(m, m->shm[i].id) <= 1) continue;
+        dup_entries++;                                   /* every entry living on an ambiguous id */
+        int counted_before = 0;
+        for (int j = 0; j < i; j++)
+            if (m->shm[j].used && m->shm[j].id == m->shm[i].id) { counted_before = 1; break; }
+        if (!counted_before) dup_ids++;                  /* count each ambiguous id once */
+    }
     flock(fd, LOCK_UN);
     close(fd);
-    printf("LIST entries=%d table=%s\n", n, table_ok ? "ok" : "unknown-layout");
+    printf("LIST entries=%d table=%s dup-ids=%d dup-entries=%d\n",
+           n, table_ok ? "ok" : "unknown-layout", dup_ids, dup_entries);
     return table_ok ? 0 : 13;
+}
+
+/* RECLAIM (SHIM-F1 / CRITIC-PG-LOCAL-RECOVER2 finding 6): drain the orphan entries a crashed postmaster and its
+ * backends accumulated, so the 64-slot table cannot fill up and refuse the next start with ENOSPC - the failure
+ * this harness actually hit as "No space left on device" during startup. Orphanhood is proven by the SAME witness
+ * the single-key reap uses (a postgres-family process whose cmdline carries -D <pgdata>), and additionally every
+ * entry a live postmaster claims for itself - from its own pidfile, whatever data dir it serves, because one shim
+ * table is shared by every cluster in the container - is skipped. Entries whose id is claimed by more than one
+ * used entry are skipped: an ambiguous id can never be shown to belong to the entry being freed. */
+struct reclaim_candidate { int key, id; unsigned size; };
+
+static int reclaim_table(const char *pgdata) {
+    if (pgdata[0] != '/') {
+        fprintf(stderr, "PG-SHM-REAP BAD ARGUMENT pgdata must be an absolute path - it is the live-owner witness, not a label\n");
+        return 1;
+    }
+    int fd = open(META_PATH, O_RDWR);
+    if (fd < 0) { printf("RECLAIMED pgdata=%s freed=0 table=absent slots-used=0\n", pgdata); return 0; }
+    void *map = mmap(NULL, META_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        fprintf(stderr, "PG-SHM-REAP STATFAIL pgdata=%s mmap=%s\n", pgdata, strerror(errno));
+        close(fd);
+        return 13;
+    }
+    struct meta *m = (struct meta *) map;
+    if (flock(fd, LOCK_EX) != 0) {
+        fprintf(stderr, "PG-SHM-REAP STATFAIL pgdata=%s flock=%s\n", pgdata, strerror(errno));
+        close(fd);
+        return 13;
+    }
+    if (!table_layout_ok(m)) {
+        flock(fd, LOCK_UN);
+        printf("RECLAIM HELD pgdata=%s freed=0 reason=unknown-layout\n", pgdata);
+        fprintf(stderr, "PG-SHM-REAP RECLAIM HELD: the table does not look like this shim's, so nothing was freed.\n");
+        close(fd);
+        return 13;
+    }
+    int live = live_owner_present(pgdata);
+    int nclaims = -1, unresolved = 0;
+    struct live_claim claims[32];
+    if (live == 0) { nclaims = collect_live_claims(claims, 32, &unresolved); }
+    if (live != 0 || nclaims < 0 || unresolved) {
+        const char *why = live > 0 ? "postmaster-serves-this-pgdata"
+                        : (nclaims < 0 ? "proc-unreadable" : "live-postmaster-claim-unresolved");
+        flock(fd, LOCK_UN);
+        printf("RECLAIM HELD pgdata=%s freed=0 live-owner=%d reason=%s\n", pgdata, live, why);
+        fprintf(stderr, "PG-SHM-REAP RECLAIM HELD: %s, so no entry is proven orphaned and nothing was removed.\n",
+                live > 0 ? "a live postmaster serves this data dir"
+                         : (nclaims < 0 ? "/proc could not be read"
+                                        : "a live postmaster's own key/id could not be read from its pidfile"));
+        close(fd);
+        return 11;
+    }
+
+    struct reclaim_candidate cand[MAXIPC];
+    int ncand = 0, ambig = 0, skipped_live = 0;
+    for (int i = 0; i < MAXIPC; i++) {
+        if (!m->shm[i].used) continue;
+        int key = m->shm[i].key, id = m->shm[i].id;
+        int holders = count_holders(m, id);
+        if (holders != 1) {
+            printf("ENTRY-SKIP key=%d id=%d reason=ambiguous-id holders=%d\n", key, id, holders);
+            ambig++;
+            continue;
+        }
+        if (claimed_live(claims, nclaims, key, id)) {
+            printf("ENTRY-SKIP key=%d id=%d reason=live-postmaster-claim\n", key, id);
+            skipped_live++;
+            continue;
+        }
+        cand[ncand++] = (struct reclaim_candidate){ key, id, m->shm[i].size };
+    }
+    /* The shim takes the same flock on its own fd, so the lock is released before every shmctl(). Each candidate
+       is re-resolved under a fresh lock first: an entry whose shape changed, or whose id gained a second holder
+       while the lock was down, is skipped instead of removed. */
+    flock(fd, LOCK_UN);
+    int freed = 0, failed = 0;
+    for (int c = 0; c < ncand; c++) {
+        if (flock(fd, LOCK_EX) == 0) {
+            int exact = 0;
+            for (int i = 0; i < MAXIPC; i++)
+                if (m->shm[i].used && m->shm[i].key == cand[c].key && m->shm[i].id == cand[c].id
+                    && m->shm[i].size == cand[c].size) exact++;
+            int holders = count_holders(m, cand[c].id);
+            flock(fd, LOCK_UN);
+            if (exact != 1 || holders != 1) {
+                printf("ENTRY-SKIP key=%d id=%d reason=table-changed-or-ambiguous holders=%d\n",
+                       cand[c].key, cand[c].id, holders);
+                ambig++;
+                continue;
+            }
+        }
+        if (seg_exists(cand[c].id)) {
+            errno = 0;
+            if (shmctl(cand[c].id, IPC_RMID, NULL) != 0) {
+                printf("ENTRY-FAIL key=%d id=%d errno=%d (%s)\n", cand[c].key, cand[c].id, errno, strerror(errno));
+                failed++;
+                continue;
+            }
+        }
+        if (clear_by_key_id(fd, m, cand[c].key, cand[c].id) != 0) { failed++; continue; }
+        printf("ENTRY-FREED key=%d id=%d size=%u orphan-proof=no-live-postmaster-for:%s\n",
+               cand[c].key, cand[c].id, cand[c].size, pgdata);
+        freed++;
+    }
+    int used_now = 0;
+    if (flock(fd, LOCK_EX) == 0) {
+        for (int i = 0; i < MAXIPC; i++) if (m->shm[i].used) used_now++;
+        flock(fd, LOCK_UN);
+    }
+    printf("RECLAIMED pgdata=%s freed=%d skipped-ambiguous=%d skipped-live-claim=%d failed=%d slots-used=%d\n",
+           pgdata, freed, ambig, skipped_live, failed, used_now);
+    close(fd);
+    return failed > 0 ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--list") == 0) return list_table();
+    if (argc == 3 && strcmp(argv[1], "--reclaim") == 0) return reclaim_table(argv[2]);
     if (argc < 3 || argc > 4) {
-        fprintf(stderr, "usage: pg-shm-reap <key> <pgdata> [expected_seg_id] | pg-shm-reap --list\n");
+        fprintf(stderr, "usage: pg-shm-reap <key> <pgdata> [expected_seg_id] | pg-shm-reap --list | pg-shm-reap --reclaim <pgdata>\n");
         return 1;
     }
     long want_key = parse_long(argv[1]);
@@ -438,6 +1073,20 @@ int main(int argc, char **argv) {
     int id = hit->id;
     int natt = (int) hit->natt;
     unsigned size = hit->size;
+
+    /* F1 unlink guard, and the reason it comes before every other check: the segment FILE is named by the id, so
+     * an id claimed by two used entries cannot be removed without destroying the other one. Refuse, name the
+     * ambiguity, unlink nothing - not even on the half-torn path (that is the path the measured incident took). */
+    int holders = count_holders(m, id);
+    if (holders != 1) {
+        printf("AMBIG key=%ld id=%d natt=%d size=%u holders=%d reason=ambiguous-id unlink-refused\n",
+               want_key, id, natt, size, holders);
+        fprintf(stderr, "PG-SHM-REAP AMBIG: id=%d is claimed by %d used entries, so seg.%d cannot be shown to belong to key=%ld alone - nothing was removed.\n",
+                id, holders, id, want_key);
+        flock(fd, LOCK_UN);
+        close(fd);
+        return 14;
+    }
 
     /* BLOCKER 1 (CRITIC-PG-LOCAL-RECOVER finding 1): orphanhood is proven here or nowhere. The witness runs for
      * EVERY candidate, whatever natt reads - natt==0 is the normal state of a LIVE cluster's own recorded key on
@@ -681,6 +1330,10 @@ cleanup_stale() {  # the idempotent pre-flight. Safe by construction: every bran
     else
       echo "PG NOTE: no postmaster.pid and no record in $SHM_KEY_RECORD - the SysV key PostgreSQL used for $PGDATA is unknown, so no orphan can be identified automatically. If the start below dies on a stale shared-memory block: 'bash ${BASH_SOURCE[0]} shm-list' to see the shim's segments, then 'bash ${BASH_SOURCE[0]} reap-shm <key> <segment-id>' to free one (it refuses anything a live postmaster still serves)."
     fi
+    # Orphanhood is proven in this branch as well (no pidfile AND the live witness found no postmaster for
+    # $PGDATA), so the accumulated table is drained here too: the key of one dead postmaster is not the only
+    # thing a crash leaves behind, and a full table is what makes the next start fail.
+    reclaim_pg_shm
     return 0
   fi
   local pid datadir shmkey shmseg
@@ -722,6 +1375,9 @@ cleanup_stale() {  # the idempotent pre-flight. Safe by construction: every bran
   reap_pg_shm "$shmkey" "key recorded in stale $pidfile" "$shmseg"
   rm -f "$pidfile" && echo "PG NOTE: removed stale $pidfile (pid $pid is dead, no live postmaster serves $PGDATA)" \
     || fail "cannot remove stale $pidfile: remove it manually (no postgres -D $PGDATA is running), then re-run"
+  # role_rc 1 plus no live witness also proves every OTHER entry of this table that no live postmaster claims is an
+  # orphan: drain them so the crash that made this pidfile cannot also have filled the 64-slot table (F6).
+  reclaim_pg_shm
 }
 
 run_reaper() {  # args: <key> [segment id]. Sets REAP_OUT (helper output) and REAP_RC (helper exit code).
@@ -761,9 +1417,30 @@ reap_pg_shm() {  # args: <key> [human label] [segment id PG recorded for that ke
     0)  echo "PG NOTE: orphaned SysV segment freed - $label: $line" ;;
     11) echo "PG NOTE: SysV segment HELD, orphanhood not proven - $label: $line (nothing removed, as required)" ;;
     12) : ;;  # no segment for this key: nothing to reap
+    14) echo "PG NOTE: SysV segment id AMBIGUOUS - $label: $line (a duplicate id is held by more than one used entry, so unlinking seg.<id> would destroy an entry this reaper never examined; refused, nothing removed - run 'bash ${BASH_SOURCE[0]} shm-list' and repair the table by hand)" ;;
     1)  echo "PG NOTE: reaper failed - $label: $line"
         fail "orphaned SysV segment of $label cannot be freed automatically: run 'bash ${BASH_SOURCE[0]} reap-shm $key${segid:+ $segid}' by hand - it prints the helper's verdict and removes nothing unless no live postmaster serves $PGDATA" ;;
     *)  echo "PG NOTE: unexpected reaper rc=$rc - $label: $line" ;;
+  esac
+  return 0
+}
+
+# reclaim_pg_shm (SHIM-F1 / CRITIC-PG-LOCAL-RECOVER2 finding 6): drain the orphan entries a killed postmaster and
+# its backends accumulated in the shim's 64-slot table. Without it the table fills up (measured: 56/64 slots and
+# 20.5 MiB of natt=0 orphans with no reclaim path) and the next postmaster start fails with "No space left on
+# device" - the outage this unit was opened for. It is called ONLY from a cleanup_stale branch that has already
+# proved no live postmaster serves $PGDATA, and the helper re-proves it in its own process: the same -D $PGDATA /
+# postgres-family witness, plus the recorded (key, id) of every live postmaster it can find in /proc, and a skip for
+# every entry whose id is claimed by more than one used entry. A failed drain never aborts the start: the single-key
+# recovery above stands on its own, and the failure is named with the manual command that repeats the drain.
+reclaim_pg_shm() {  # no args: $PGDATA is the orphanhood witness
+  local out rc line
+  out="$("$ROOT/pg-shm-reap" --reclaim "$PGDATA" 2>&1)"; rc=$?
+  line="$(printf '%s\n' "$out" | grep -E '^(RECLAIMED|RECLAIM HELD)' | tail -1)"
+  case "$rc" in
+    0)  echo "PG NOTE: orphan drain - ${line:-no entries to drain}" ;;
+    11) echo "PG NOTE: orphan drain skipped - ${line:-HELD} (nothing removed, as required)" ;;
+    *)  echo "PG NOTE: orphan drain FAILED rc=$rc - ${line:-no result line} (single-key recovery above stands on its own; run 'bash ${BASH_SOURCE[0]} reclaim-shm' by hand)" ;;
   esac
   return 0
 }
@@ -817,6 +1494,14 @@ case "${1:-status}" in
     build_reap_helper
     "$ROOT/pg-shm-reap" --list
     ;;
+  reclaim-shm)  # manual orphan drain (SHIM-F1/F6): free every entry of the shim's table that no live postmaster
+                # claims, under exactly the proof the automatic path requires - no live postmaster serves $PGDATA,
+                # every live postmaster's own recorded (key, id) skipped whatever data dir it serves, and every
+                # entry whose id is claimed by more than one used entry skipped. Exit 0 drained, 11 HELD,
+                # 13 unknown layout, 1 a named per-entry failure. Nothing is removed while a cluster is up.
+    build_reap_helper
+    "$ROOT/pg-shm-reap" --reclaim "$PGDATA"
+    ;;
   stop)
     runuser -u pgtest -- "$PGBIN/pg_ctl" -D "$PGDATA" stop -m fast ;;
   dsn)
@@ -824,5 +1509,5 @@ case "${1:-status}" in
   sql)
     shift; runuser -u "$PGADMIN_ROLE" -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d "$PGSCRATCH_DB" -c "$*" ;;
   *)
-    echo "usage: pg-local.sh {status|init|ensure|run|stop|dsn|sql}" ; exit 2 ;;
+    echo "usage: pg-local.sh {status|init|ensure|run|stop|reap-shm|shm-list|reclaim-shm|dsn|sql}" ; exit 2 ;;
 esac

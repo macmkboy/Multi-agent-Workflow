@@ -15,7 +15,9 @@ Verified: `shmget ret=-1 errno=38 (Function not implemented)` unpatched; with th
 shim, cross-process shm + semaphore acquisition work.
 
 ## Durable paths (never /tmp — it is wiped between sessions)
-- shim: `/workspace/.tools/sysvshm/shim.c` → `shim.so` (gcc `-shared -fPIC -O2`)
+- shim: `/workspace/.tools/sysvshm/shim.c` → `shim.so` (gcc `-shared -fPIC -O2`). The canonical copy of
+  `shim.c` is the heredoc inside `pg-local.sh`'s `build_shim` (SHIM-F1): the durable file is regenerated from it
+  when the script is newer or the file is missing, and `shim.so` is recompiled whenever it lags either.
 - crash-recovery helper: `/workspace/.tools/sysvshm/pg-shm-reap.c` → `pg-shm-reap` (the `shmctl(IPC_RMID)`
   replacement for `ipcrm`, which cannot work here because the kernel shm syscalls are ENOSYS; built by
   `pg-local.sh`'s `build_reap_helper` on demand)
@@ -47,8 +49,9 @@ restarted, reached accepting, and provisioned `clinic`/`clinic_test` with no man
 segment of a key Postgres does not reuse does not block startup and is deliberately left alone (the reaper is
 strictly key-scoped, and its live-owner scan is scoped to this data dir).
 
-Manual paths, both safe against a live cluster: `pg-local.sh shm-list` (read-only dump of the shim's segment
-table) and `pg-local.sh reap-shm <key> [segment-id]`, which applies the same proof and answers HELD instead of
+Manual paths, all three safe against a live cluster: `pg-local.sh shm-list` (read-only dump of the shim's segment
+table, including a `dup-ids=` count), `pg-local.sh reap-shm <key> [segment-id]`, which applies the same proof and
+answers HELD (or `AMBIG` when an id is claimed by more than one entry) instead of
 removing anything.
 
 ## Using it
