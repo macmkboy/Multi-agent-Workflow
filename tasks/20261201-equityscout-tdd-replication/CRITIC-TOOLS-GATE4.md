@@ -4,7 +4,7 @@ Reviewer note: verdict formed only from checks I ran myself. `TOOLS-GATE4-STATUS
 conclusion was deferred to. The shared scratch cluster on port 5433 was never bound, stopped or restarted —
 every stub test used dummy ports 5491/5492/5493. No commits, no pushes.
 
-Verdict: (to be determined by my checks below)
+Verdict: **FAIL** (full reasoning in `## Verdict` below; formed only from the checks in the table, not from any builder claim)
 
 ## Verification table (B = builder-reported, C = critic-run/critic-observed)
 

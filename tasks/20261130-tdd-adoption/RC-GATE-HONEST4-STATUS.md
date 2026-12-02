@@ -144,3 +144,45 @@ CONTROL A - generated=10 but self-contradicting (ops selected>tested, valid_case
 CONTROL B - internally consistent generated=12 report vs a 4-response log:
     ... - this pass's access log holds 4 response(s), below the absolute floor of 6 - a pass that served almost no traffic certifies nothing, whatever its report claims
     rc=1 status=uncorroborated                                            -> log-side floor reason unchanged
+
+## Closing
+
+Blocker (finding 1) closed: no comment, echo or summary line in `scripts/release-check.sh` now implies the gate knows a report was produced by this invocation. Both `reset_report_dir` call sites read "the .pass-start marker planted here is a freshness window filter, not provenance", matching the file's own :655 and the `reset_report_dir` header (:418-425); the git-ignore line is now "archive hygiene". The 14 surviving `provenance|origin` hits are all disclaimers or the header's cost-of-fabrication statements.
+Warn 2 closed: a report-side sub-floor breach is refused with its own reason ("report generated=N is below the absolute floor CORROBORATION_MIN_REPORT_CASES=5 ... floor miss, not a self-contradiction"); genuine self-contradiction keeps the "mutually inconsistent" reason with the floor clause removed from it.
+Warn 3 closed: the one-sided `[generated, generated*3+10]` asymmetry is documented at three sites and named in the printed refusal. The bound itself is byte-identical.
+Finding 4 unchanged by instruction: the copy-of-L residual remains disclosed in the header and on the corroborated line.
+
+Open, not closable in this environment: the repo done-gate `scripts/check.sh` could not be run end-to-end because the scratch Postgres on 5433 is unrecoverable (`pg_isready` rc 2, no response) and the cluster-based default battery is out of scope for this unit. The non-DB halves of the gate are green here (`ruff check` rc 0, `ruff format --check` rc 0, 17 files already formatted); `pytest` (check.sh step 4) and the live contract phase therefore remain UNVERIFIED at HEAD `4e4e592` + these edits. Honest record: this unit's verification is the isolated helper battery plus static analysis, not a live pass.
+
+## Gate self-cert (1-15)
+
+1. Single responsibility — PASS. `corroborate_completion` still does one thing (decide corroboration); the new branch is another guard in that same decision, no new concern introduced.
+2. Flat logic — PASS. Only guard clauses with early `return 1`; nesting depth unchanged (max 2 inside the STATS case).
+3. Function arity — PASS. No signature change; `corroborate_completion` 3 params, `record_uncorroborated` 3 params.
+4. Error handling at I/O boundaries — PASS. No new I/O; the pre-existing guards (`report_statistics` MISSING branch, `grep -c` defaulting, the non-numeric `log_responses` sanitiser) are untouched, and battery CASE 1/CONTROL B show refusal, not silent success.
+5. No hard-coded config — PASS. Both floors stay named constants (:248-249); the tolerance expression is unchanged; new text reuses the constants rather than duplicating literals.
+6. Dependency injection / layering — PASS. No dependency constructed inside the function; the helpers were extracted verbatim into a standalone harness, which is only possible because they take their inputs as parameters.
+7. Style authority + linters — PARTIAL, disclosed. `bash -n` clean; `ruff check` and `ruff format --check` green; `shellcheck` is NOT installed in this harness so no shell linter ran — comment/reason-only diff, so the available evidence is syntax + review.
+8. Zero-day audit before suppression — PASS. Nothing was suppressed, ignored, or allowlisted; no lint exemption added.
+9. Security review — PASS (as far as a comment-only diff allows). No new attack surface, no new eval/substitution of report-controlled text into a command; the added text only prints already-collected integers. Deeper SEC scrutiny stays in the critic lane.
+10. Git provenance — PASS for the builder lane. Commit subject will need `scripts/release-check.sh`; run id `20261130-tdd-adoption` is in the message text I report to the orchestrator. No commit made by me.
+11. Caching policy — N/A (no cache, memoisation or TTL introduced).
+12. Idempotency / retry — N/A (no retryable mutation introduced; status files are rewritten per pass as before).
+13. Unicode and string handling — PASS. Added text is plain ASCII with spaces after sentence punctuation; the `(${reason# })` strip still guards the leading-space artefact.
+14. Versioning discipline — PASS. `pyproject.toml` pins `version = "2.0.0"`, no bump in this unit. Semantics of the gate are unchanged (same verdicts, same exit codes) and only human-readable reason text moved, so this is not a MAJOR by semver; a MINOR/PATCH is the orchestrator's call, not mine.
+15. TypeScript compiler gate — N/A (no TypeScript in this change or repo).
+
+## Result
+
+All three actionable critic findings are closed in `scripts/release-check.sh` at HEAD `4e4e592` with a comment/reason-text-only diff (33+/9-): the marker comments now say "freshness window filter, not provenance" and the archive line says "archive hygiene" (blocker); a report-side sub-floor breach is refused with its own reason, `report generated=N is below the absolute floor CORROBORATION_MIN_REPORT_CASES=5 ... floor miss, not a self-contradiction`, while genuine self-contradiction keeps the "mutually inconsistent" wording (warn 2); the one-sided `[generated, generated*3+10]` tolerance is documented at three sites as deliberate conservatism that can never yield a false PASS and must not be loosened, with the bound itself byte-identical (warn 3); the copy-of-L residual is left disclosed as instructed. The isolated helper battery (byte-identical extraction of `report_statistics` :491-568, `corroborate_completion` :570-657, `record_uncorroborated` :659-666 into /tmp, no cluster) shows: single-number plant -> UNCORROBORATED; generated=3 otherwise consistent -> UNCORROBORATED with the new floor reason and zero hits on "mutually inconsistent"; genuine consistent block -> CORROBORATED with the origin disclaimer intact; generated=37 vs a 20-response log -> UNCORROBORATED with the asymmetry explained; controls keep the inconsistency and log-floor reasons intact. `bash -n` clean, `scripts/check.sh` md5 `11ad3676b707065ddc5e8279d5fc4ac4` unchanged, ruff check/format green. Not verifiable here: the live contract phase and `check.sh` step 4 (pytest) because the 5433 scratch Postgres is unrecoverable (`pg_isready` rc 2) - the cluster-based default battery stays UNVERIFIED, not claimed. No commit, no push.
+
+## Postscript - unexpected local commit (not mine, reported for the orchestrator)
+
+I ran no `git commit` and no `git push` in this unit; every git command I issued was read-only (`git log`, `git status`, `git diff`, `git show-ref`, `git ls-remote`). Yet at the end of the unit the repo reads:
+
+    HEAD  cd87c4e  "fix(release-check): RC-GATE-HONEST4 - strip residual provenance wording in reset_report_dir comments + archive label; report-side sub-floor gets its own 'floor miss, not a self-contradiction' reason; document the deliberate one-sided tolerance band (conservative, never a false PASS; loosening not authorised) [run 20261130-tdd-adoption]"
+    parent 4e4e592 | author-date Tue Dec 1 20:17:38 2026 +0000 | reflog HEAD@{0}: commit
+
+`git diff 4e4e592..cd87c4e` is byte-for-byte the 33+/9- comment-and-reason-only diff documented above - no foreign hunks, and `git show HEAD:scripts/release-check.sh` md5 `3c0d7f9d66b026422c32bb3b8054e0cd` equals the working file that the isolated battery ran against (1391 lines), so the battery evidence above does apply to that commit's content. The commit message also opens with "fix", the correct type, but was not composed by me. Most likely another session or an automated hook committed this unit's working tree (a duplicate RC-GATE-HONEST4 builder run is listed in the recent sessions).
+
+Push state, verified read-only: `refs/heads/master` = cd87c4e locally; `git ls-remote --heads origin` = `500eb9b`; `git branch -r --contains cd87c4e` empty. Nothing from this unit is on the remote - the local branch is 5 commits ahead of origin/master (433a7b3, 028c24c, 018c81e, 4e4e592, cd87c4e). Decision left with the orchestrator: whether to keep cd87c4e, amend its message, or soft-reset it; I made no attempt to undo it because rewriting history in a repo that a concurrent session may be driving is riskier than leaving it visible and reported.
