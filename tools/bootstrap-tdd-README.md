@@ -304,7 +304,10 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
   starting up` (SQLSTATE 57P03). Both polls share one budget and every sleep inside it is clamped to the
   time remaining, so `ensure` names its own failure before this stage's `timeout 90s` can kill it, and the
   scratch role/db provisioning's exit status is acted on: a failed provision is `PG FAILED ... provisioning
-  FAILED`, never `PG UP`. The 4 x 90 s gate-level retry below is kept as defense-in-depth, not as the fix.
+  FAILED`, never `PG UP`. The bound governs SLEEPING only: total wall time = bound + probe cost (each
+  `python3` probe measures ~0.8 s), and the 10 s headroom exists to absorb that probe cost - the bound is
+  not a hard wall-clock guarantee (TOOLS-GATE4F, CRITIC-TOOLS-GATE4R warn 4). The 4 x 90 s gate-level
+  retry below is kept as defense-in-depth, not as the fix.
   Three genuinely cold boots (cluster fully stopped between each) all exited 0 on attempt 1 in this run.
 - Scratch root is now an exact path, not a basename pattern. `scratch_root_ok` accepts a root only if it
   is the declared root or a descendant of it, sits directly inside `SCRATCH_PARENT_DIR` (which is derived

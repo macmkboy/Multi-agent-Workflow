@@ -43,6 +43,11 @@ PG_READY_POLL_S="${PG_READY_POLL_S:-0.5}"        # seconds between probes (fract
 # bound). A knob above the cap is clamped AND the clamp is announced, never applied silently.
 GATE_WARM_TIMEOUT_S="${GATE_WARM_TIMEOUT_S:-90}"   # mirrors tools/check.sh:91
 PG_READY_HEADROOM_S="${PG_READY_HEADROOM_S:-10}"   # the budget has to finish this far inside the gate's kill
+# Magnitude ceiling for the gate-mirror knobs (TOOLS-GATE4F): the cap is computed by subtraction, so both
+# operands stay small. 999999 s is already ~11.6 days - anything larger is named-rejected, never silently
+# wrapped by bash arithmetic. PG_READY_TIMEOUT_S itself is NOT ceiling-rejected: absurd values are
+# announced-clamped to the cap by digits_exceed (see ready_budget).
+PG_KNOB_MAX=999999
 export LD_PRELOAD="$ROOT/shim.so"
 
 port_alive() {
@@ -60,20 +65,29 @@ pg_accepting() {  # the strong predicate: pg_isready rc 0 == the postmaster ACCE
   pg_isready -q -t 2 -h 127.0.0.1 -p "$PGPORT" -U "$PGADMIN_ROLE" -d postgres >/dev/null 2>&1
 }
 
-ready_budget() {  # validate + clamp the two wait knobs (CRITIC-TOOLS-GATE4 findings 2 and 5). Every bad knob
-  # is a NAMED failure, not a bare `set -u` crash, and the wait budget is capped inside the gate's timeout.
+ready_budget() {  # validate + clamp the two wait knobs (CRITIC-TOOLS-GATE4 findings 2 and 5, closed for
+  # absurd magnitudes by TOOLS-GATE4F/CRITIC-TOOLS-GATE4R finding 2). Every bad knob is a NAMED failure,
+  # not a bare `set -u` crash, and the wait budget is capped inside the gate's timeout. No clamp comparison
+  # performs an integer conversion a huge knob could overflow: clamping uses digits_exceed.
   is_whole_number "$PG_READY_TIMEOUT_S" || fail "PG_READY_TIMEOUT_S='$PG_READY_TIMEOUT_S' is not a whole number of seconds"
   is_whole_number "$GATE_WARM_TIMEOUT_S" || fail "GATE_WARM_TIMEOUT_S='$GATE_WARM_TIMEOUT_S' is not a whole number of seconds"
   is_whole_number "$PG_READY_HEADROOM_S" || fail "PG_READY_HEADROOM_S='$PG_READY_HEADROOM_S' is not a whole number of seconds"
   is_positive_number "$PG_READY_POLL_S" || fail "PG_READY_POLL_S='$PG_READY_POLL_S' is not a positive number of seconds (0 would spin)"
+  digits_exceed "$GATE_WARM_TIMEOUT_S" "$PG_KNOB_MAX" && fail "GATE_WARM_TIMEOUT_S='$GATE_WARM_TIMEOUT_S' is above ${PG_KNOB_MAX}s: no plausible gate timeout, and the readiness cap could not be computed safely"
+  digits_exceed "$PG_READY_HEADROOM_S" "$PG_KNOB_MAX" && fail "PG_READY_HEADROOM_S='$PG_READY_HEADROOM_S' is above ${PG_KNOB_MAX}s: no plausible headroom, and the readiness cap could not be computed safely"
   local cap=$(( GATE_WARM_TIMEOUT_S - PG_READY_HEADROOM_S ))
   [ "$cap" -ge 1 ] || fail "the readiness cap is ${cap}s: GATE_WARM_TIMEOUT_S=$GATE_WARM_TIMEOUT_S minus PG_READY_HEADROOM_S=$PG_READY_HEADROOM_S must leave at least 1s"
-  if [ "$PG_READY_TIMEOUT_S" -gt "$cap" ]; then
+  if digits_exceed "$PG_READY_TIMEOUT_S" "$cap"; then  # overflow-safe: announced clamp of ANY value above
     echo "PG NOTE: PG_READY_TIMEOUT_S=$PG_READY_TIMEOUT_S clamped to ${cap}s (gate warm timeout ${GATE_WARM_TIMEOUT_S}s minus ${PG_READY_HEADROOM_S}s headroom)"
-    PG_READY_TIMEOUT_S="$cap"
+    PG_READY_TIMEOUT_S="$cap"                           # the cap, whether 300 or 10^24 - no integer test
   fi
   PG_READY_POLL_WHOLE="${PG_READY_POLL_S%%.*}"   # integer part, for the sleep clamp below
-  READY_DEADLINE=$(( SECONDS + PG_READY_TIMEOUT_S ))
+  if digits_exceed "$PG_READY_POLL_WHOLE" "$cap"; then
+    echo "PG NOTE: PG_READY_POLL_S=$PG_READY_POLL_S clamped to ${cap}s (a poll interval above the readiness cap would break the sleep clamp's whole-part comparison the same way)"
+    PG_READY_POLL_S="$cap"
+    PG_READY_POLL_WHOLE="$cap"
+  fi
+  READY_DEADLINE=$(( SECONDS + PG_READY_TIMEOUT_S ))  # safe: PG_READY_TIMEOUT_S <= cap <= PG_KNOB_MAX here
 }
 
 poll_sleep() {  # the clamp: sleep min(PG_READY_POLL_S, time left), never past READY_DEADLINE.
@@ -108,8 +122,27 @@ is_positive_number() {  # one arg: 0 when the value is a positive decimal number
     *.*) case "${v%%.*}" in ''|*[!0-9]*) return 1 ;; esac
          case "${v#*.}"  in ''|*[!0-9]*) return 1 ;; esac ;;
   esac
-  [ "${v%%.*}" -ge 1 ] && return 0
-  case "$v" in *[1-9]*) return 0 ;; esac   # 0.x counts only if it carries a non-zero digit
+  case "${v%%.*}" in *[1-9]*) return 0 ;; esac  # integer part >= 1, decided from digits only: a knob
+                                                # like 10^24 must never reach a numeric test here either
+  case "$v" in *[1-9]*) return 0 ;; esac        # 0.xxx counts only if it actually carries a non-zero digit
+  return 1
+}
+
+# Digits-only comparator (TOOLS-GATE4F, CRITIC-TOOLS-GATE4R finding 2): 0 when value > ceiling.
+# Decided by digit count and, at equal digit counts, plain string order - the value is NEVER converted
+# to an integer. `[ 999999999999999999999999 -gt 80 ]` errors ("integer expression expected"), the clamp
+# branch is skipped, and bash 5.2 then SILENTLY WRAPS the huge literal in $(( ... ))
+# (999999999999999999999999 -> 2003764205206896639): an effectively infinite READY_DEADLINE bounded only
+# by the gate's external timeout. No integer comparison ever sees a knob that could overflow.
+digits_exceed() {  # two digit-strings: 0 when $1 > $2, without numeric conversion
+  local v="$1" n="$2"
+  while [ -n "$v" ] && [ "${v#0}" != "$v" ]; do v="${v#0}"; done
+  while [ -n "$n" ] && [ "${n#0}" != "$n" ]; do n="${n#0}"; done
+  [ -z "$v" ] && v=0
+  [ -z "$n" ] && n=0
+  [ "${#v}" -gt "${#n}" ] && return 0
+  [ "${#v}" -lt "${#n}" ] && return 1
+  [ "$v" \> "$n" ] && return 0
   return 1
 }
 

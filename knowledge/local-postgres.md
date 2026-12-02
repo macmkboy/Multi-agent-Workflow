@@ -57,6 +57,13 @@ Prefer it over spawning Python in done-gate scripts; a stdlib socket check is an
 acceptable fallback. Do **not** use `ss` as a witness — it is unreliable for
 listeners on this device.
 
+## The readiness bound governs sleeping only
+`ensure`'s `PG_READY_TIMEOUT_S` (60 default; anything above the cap is announced-clamped to 80 s = gate
+warm 90 - 10 headroom, absurd magnitudes included) bounds the SLEEPING inside the readiness polls only.
+Total wall time = bound + probe cost (each `python3` port probe measures ~0.8 s), so a bounded wait can
+finish a couple of seconds past the bound; the 10 s headroom exists to absorb that probe cost. The bound
+is not a hard wall-clock guarantee (TOOLS-GATE4F, CRITIC-TOOLS-GATE4R warn 4).
+
 ## Test discipline
 Disposable scratch database only; reset schema per run (`TRUNCATE ... RESTART
 IDENTITY`); test configuration must reject a production/Neon URL outright.
