@@ -22,18 +22,34 @@ shim, cross-process shm + semaphore acquisition work.
 - cluster data: `/workspace/.local/pgdata`
 - control script: `/workspace/multiagent/tools/pg-local.sh`
 
-## Crash recovery (PG-LOCAL-RECOVER)
+## Crash recovery (PG-LOCAL-RECOVER, repaired by PG-LOCAL-RECOVER2)
 `ensure` runs an idempotent pre-flight before its wait/provision flow. If the previous postmaster was
 unclean-killed, it removes the stale `postmaster.pid` (only when the recorded pid is dead AND no live
-`postgres -D $PGDATA` exists) and frees the orphaned SysV segment(s) of **$PGDATA's own keys only** — the key
-recorded on line 7 of the pidfile (PG18 records `"<key> <dsm-id>"` there) and the deterministically computed
-IPCKey of the data-dir path (needed when the pidfile itself is gone). Freeing goes through the shim
-(`LD_PRELOAD`), since `ipcrm` is unimplemented here. A segment owned by a live process (the shim's natt is
-never decremented when an attacher dies, so natt alone is not evidence) is HELD, never removed; if the orphan
-cannot be freed, `ensure` names the exact manual command. After a SIGKILLed postmaster this was verified
-end-to-end: one `ensure` cleared the pidfile, reaped the orphan, restarted, reached accepting, and provisioned
-`clinic`/`clinic_test` with no manual step. A leaked main-block segment of a key Postgres does not reuse does
-not block startup and is deliberately left alone (the reaper is strictly $PGDATA-keyed).
+`postgres -D $PGDATA` exists) and frees the orphaned SysV segment of **$PGDATA's own recorded key only**.
+
+Which key that is, stated plainly: PostgreSQL records it on line 7 of `postmaster.pid`
+(`<key> <segment-id>`, measured `3123211 61`), and `pg-local.sh` copies that pair into
+`/workspace/.tools/sysvshm/pg-shm-keys` on every pre-flight and after every successful `ensure`. **There is no
+computed key.** The data-dir path does not encode the key deterministically - a djb2-family search over
+`/workspace/.local/pgdata` (init 0/1/131/5381/131071 × mult 5/17/31/33/131/65599/16777619 × 32- and 64-bit folds)
+never produced the recorded `3123211` - so the earlier "computed IPCKey for the pidfile-less case" fallback was
+deleted rather than kept as a claim that never matched. If the pidfile is gone, cleanup uses the copy in
+`pg-shm-keys`; if that is gone too, no key is known, `ensure` says exactly that, and the manual commands are
+handed over.
+
+Removal requires PROOF of orphanhood, never a counter reading: the reaper always consults the live-owner witness
+(a postgres-family process whose cmdline carries `-D <pgdata>`) before `shmctl(IPC_RMID)`, including the
+no-pidfile case, and holds the shim's flock while it does. `natt` is reported but is not evidence - the shim
+never decrements it when an attacher dies, and `shmdt()` decrements an arbitrary entry, so a live cluster's own
+recorded key normally sits at `natt=0`. Unproven means HELD: nothing is removed. After a SIGKILLed postmaster
+this was verified end-to-end: one `ensure` reaped the orphan by its recorded key+id, cleared the pidfile,
+restarted, reached accepting, and provisioned `clinic`/`clinic_test` with no manual step. A leaked main-block
+segment of a key Postgres does not reuse does not block startup and is deliberately left alone (the reaper is
+strictly key-scoped, and its live-owner scan is scoped to this data dir).
+
+Manual paths, both safe against a live cluster: `pg-local.sh shm-list` (read-only dump of the shim's segment
+table) and `pg-local.sh reap-shm <key> [segment-id]`, which applies the same proof and answers HELD instead of
+removing anything.
 
 ## Using it
 ```bash

@@ -6,11 +6,15 @@
 #
 #   status  : is the cluster ACCEPTING connections? (pg_isready - not merely a listening port)
 #   init    : build shim + initdb cluster (idempotent)
-#   ensure  : clear stale crash state (postmaster.pid + orphaned SysV segment of $PGDATA) if the last
-#             postmaster was unclean-killed, init if needed, start if down, wait for ACCEPTING (bounded),
-#             then create the scratch role/db and name any provisioning failure  <- keepalive entry point
+#   ensure  : clear stale crash state (postmaster.pid + $PGDATA's orphaned SysV segment, and ONLY after proving
+#             that no live postmaster serves $PGDATA - the shim's natt is never evidence, see the reaper below)
+#             if the last postmaster was unclean-killed, init if needed, start if down, wait for ACCEPTING
+#             (bounded), then create the scratch role/db and name any provisioning failure  <- keepalive entry
 #   run     : run the postmaster in the foreground (use with a persistent background task)
 #   stop    : stop the cluster
+#   reap-shm: <key> [segment-id] - free one orphaned SysV segment of THIS data dir by hand, under exactly the
+#             same live-owner proof, so it is safe to run while the cluster is up (it refuses rather than removes)
+#   shm-list: print the shim's segment table (key id size natt) read-only - what the manual path needs
 #   dsn     : print the standard scratch DSN
 #   sql     : run SQL against the scratch database
 #
@@ -169,13 +173,19 @@ build_shim() {
 # is shmctl. The scratch postmaster's SysV block lives in the shim's file-backed table (/tmp/sysvshm/.meta +
 # seg.<id>), so freeing an orphan goes through the shim: shmctl(IPC_RMID) under LD_PRELOAD. The shim exposes no
 # key lookup (shmget creates, shmctl/shmat need an id), so the helper mirrors the harness shim's own meta layout
-# - same struct, same directory, read under the same flock - to find $PGDATA's key and its attach count. The
-# source lives durably next to shim.c; this heredoc recreates it if the durable tree was wiped (idempotent:
-# compile only when the binary is missing). gcc is already required for shim.so - no new dependency.
+# - same struct, same directory, read under the same flock - to find $PGDATA's key and its entry. The heredoc
+# below is the SINGLE source of truth for this helper: the durable copy next to shim.c is recreated from it when
+# the durable tree was wiped or when the script is newer than it, and the binary is rebuilt whenever either
+# source is newer than the binary - a binary older than the text that generated it is a silent divergence
+# between what is shipped and what runs. Idempotent: when both stamps say the binary is current, nothing is
+# written and nothing is compiled. gcc is already required for shim.so - no new dependency.
 build_reap_helper() {
-  [ -f "$ROOT/pg-shm-reap" ] && return 0
-  if [ ! -f "$ROOT/pg-shm-reap.c" ]; then
-    cat > "$ROOT/pg-shm-reap.c" <<'PG_SHM_REAP_EOF'
+  local src="$ROOT/pg-shm-reap.c" bin="$ROOT/pg-shm-reap" self="${BASH_SOURCE[0]}"
+  if [ -f "$bin" ] && [ -f "$src" ] && [ ! "$src" -nt "$bin" ] && [ ! "$self" -nt "$src" ]; then
+    return 0
+  fi
+  if [ ! -f "$src" ] || [ "$self" -nt "$src" ]; then   # durable copy missing, or the script that embeds it is newer
+    cat > "$src" <<'PG_SHM_REAP_EOF'
 /*
  * pg-shm-reap: free ONE orphaned SysV shared-memory block of this harness's scratch cluster.
  *
@@ -192,20 +202,30 @@ build_reap_helper() {
  * to find the entry whose key belongs to $PGDATA and to read its attach count.
  *
  * Safety rules, in this order (any of them stops the removal):
- *   - only a key listed on the command line may be touched; every other entry is left alone;
- *   - natt != 0 is NOT taken at face value: the shim's attach counter is never decremented when an attaching
- *     process dies (it has no exit hook), so the dead postmaster's own attach survives a SIGKILL as a stale
- *     count. A non-zero count is therefore cross-checked for a LIVE owner (the shim's pids.<id> registry plus
- *     a postgres-family process scan of /proc): a live owner -> NEVER removed (exit 11); none found -> the
- *     count belongs to a killed attacher and the segment is orphaned, hence freeable. When /proc cannot be
- *     read at all, the segment is HELD: absence of a witness is never treated as orphanhood;
+ *   - only a key named on the command line may be touched; every other entry is left alone;
+ *   - ORPHANHOOD MUST BE PROVEN, and `natt` is never the proof (CRITIC-PG-LOCAL-RECOVER finding 1, blocker). The
+ *     shim's attach counter is never decremented when an attaching process dies (it has no exit hook) AND shmdt()
+ *     decrements the counter of an ARBITRARY entry (shim.c:126-131 takes the first entry with natt > 0), so a
+ *     LIVE cluster's counters drift: this cluster's own live pidfile records key 3123211 while that entry sits
+ *     at natt=0. Removal therefore depends on the live-owner witness alone, for every candidate, whether natt
+ *     reads 0, 3 or 30:
+ *       - a live owner is a process whose /proc/<pid>/comm is a postgres-family name AND whose /proc/<pid>/cmdline
+ *         carries "-D" together with the data dir named on the command line -> live owner: HELD (exit 11);
+ *       - /proc cannot be read at all -> HELD (exit 11): absence of a witness is never treated as orphanhood;
+ *   - optional <expected_seg_id> (the second token of postmaster.pid line 7): when given, the entry's id must
+ *     agree with it - otherwise this is not the segment that was recorded for the key -> HELD (exit 11);
+ *   - the table entry is re-read after the witness runs: if any shim client changed it in between, the situation
+ *     that was checked is no longer the situation being removed -> HELD (exit 11);
  *   - segment file missing -> a half-torn orphan: the meta entry is cleared only (exit 0);
  *   - shmctl(IPC_RMID) failing -> named failure with the exact manual step (exit 1).
  *
- * Usage: pg-shm-reap <key> [expected_bytes]   (LD_PRELOAD=$ROOT/shim.so)
- * Prints one machine-readable line: REAPED|HELD|NOTFOUND|STATFAIL|RMIDFAIL key=<key> id=<id> natt=<n> size=<bytes>
- * Exit codes: 0 reaped (or half-torn entry cleared) | 11 held by a live attach | 12 not found |
- *             13 shmctl(IPC_STAT) failed (shim not loaded?) | 1 removal failed.
+ * `--list` mode reads the table and prints every entry (key id size natt), touching nothing.
+ *
+ * Usage: pg-shm-reap <key> <pgdata> [expected_seg_id]   (LD_PRELOAD=$ROOT/shim.so)
+ *        pg-shm-reap --list
+ * Prints one machine-readable line: REAPED|HELD|NOTFOUND|STATFAIL|RMIDFAIL key=<key> id=<id> natt=<n> size=<bytes> [reason=..]
+ * Exit codes: 0 reaped (or half-torn entry cleared; 0 for --list) | 11 held: orphanhood not proven |
+ *             12 not found | 13 shmctl(IPC_STAT) failed (shim not loaded?) | 1 usage or removal failure.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -224,11 +244,14 @@ build_reap_helper() {
 #define META_PATH "/tmp/sysvshm/.meta"
 #define MAXIPC 64
 #define META_SIZE 4096
-#define DEFAULT_BYTES -1L
 
-/* Mirror of the entry/meta layout in /workspace/.tools/sysvshm/shim.c. The mirror is validated at run time:
- * an out-of-range next_shm_id (0 or > MAXIPC) can only mean a foreign table, so the helper refuses rather
- * than acting on a layout it does not understand. */
+/* Mirror of the entry/meta layout in /workspace/.tools/sysvshm/shim.c. CRITIC-PG-LOCAL-RECOVER finding 6 is
+ * right that this duplication is the weak point, so the mirror is validated at run time instead of trusted:
+ * table_layout_ok() checks what a valid table must satisfy - a positive id counter, and every used entry
+ * carrying a positive id and a non-zero size. An id counter ABOVE MAXIPC is deliberately NOT treated as a
+ * foreign layout: next_shm_id is a monotonic id counter, not a slot index, so a long-lived table legitimately
+ * passes MAXIPC (measured on this host: next_shm_id=66 with 21 entries in 64 slots), and shim.c then resets it
+ * to 1 on the next load, which is why entry ids are not monotonic here. */
 struct entry { int key; int id; unsigned size; short natt; short used; };
 struct meta {
     int next_shm_id;
@@ -247,59 +270,79 @@ static long parse_long(const char *s) {
     return v;
 }
 
+static int table_layout_ok(const struct meta *m) {  /* 0 when the table cannot be this shim's */
+    if (m->next_shm_id <= 0) return 0;   /* zeroed header: a fresh or foreign table */
+    for (int i = 0; i < MAXIPC; i++) {
+        if (!m->shm[i].used) continue;
+        if (m->shm[i].id <= 0 || m->shm[i].size == 0) return 0;
+    }
+    return 1;
+    /* Deliberately no upper bound on entry ids: shim.c meta() resets next_shm_id to 1 whenever it loads a
+     * table whose counter has passed MAXIPC, so ids are not monotonic across resets and an entry id above the
+     * current counter is normal here (measured: ids up to 65 with next_shm_id back to 7). Flagging that would
+     * be a false alarm, not a safety net. */
+}
+
 static int seg_exists(int id) {
     char path[256];
     snprintf(path, sizeof path, "%s/seg.%d", SHIM_DIR, id);
     return access(path, F_OK) == 0;
 }
 
-static int pid_alive(int pid) {  /* /proc witness (DIR for a live PID), not kill(pid,0): under proot a
-                                    * recycled PID is not reliably distinguishable through a permission error. */
-    char path[64];
-    snprintf(path, sizeof path, "/proc/%d", pid);
-    return access(path, F_OK) == 0;
+/* The ONE live-owner witness, and why it is the only one that exists here (CRITIC-PG-LOCAL-RECOVER findings
+ * 1, 3 and 5): the shim's natt is unusable (never decremented when an attacher dies, and decremented for an
+ * ARBITRARY entry by shmdt), /proc/<pid>/maps does not expose the shim's mappings under proot, and the shim has
+ * no PID registry - `pids.<id>` was documented but never written, so the claim is deleted rather than faked.
+ * What is left is a postgres-family process whose cmdline serves THIS data dir. */
+static int comm_is_postgres(const char *dname) {  /* comm is the executable's basename: postgres, or postmaster (<=PG9 era) */
+    char path[256], comm[64];
+    snprintf(path, sizeof path, "/proc/%s/comm", dname);
+    FILE *cf = fopen(path, "r");
+    if (!cf) return 0;
+    int found = 0;
+    if (fgets(comm, sizeof comm, cf))
+        found = (strncmp(comm, "postgres", 8) == 0 || strncmp(comm, "postmaster", 10) == 0);
+    fclose(cf);
+    return found;
 }
 
-/* Witness of a LIVE owner, independent of the shim's counter. The shim's natt is never decremented when an
- * attaching process dies (no exit hook), so after a SIGKILLed postmaster a stale natt>0 survives, and
- * /proc/<pid>/maps cannot be used as a witness here (proot does not expose the shim's segment mappings in it).
- * Two witnesses instead:
- *   1. the shim's own PID registry (pids.<id>, one PID per line): any listed PID still alive -> live owner;
- *   2. any live process whose /proc/<pid>/comm is a postgres-family name: the only processes that ever attach
- *      this cluster's main block are its postmaster/backends, and the scratch cluster is the ONLY postgres
- *      tree on this harness (5432's Termux server lives outside this PID namespace, and 5433 is scratch-only).
- * 1 = a live owner is present, 0 = none found, -1 = /proc unreadable (caller must not remove). */
-static int live_owner_present(int id) {
-    char path[512];
-    snprintf(path, sizeof path, "%s/pids.%d", SHIM_DIR, id);
-    FILE *f = fopen(path, "r");
-    if (f) {
-        char line[64];
-        while (fgets(line, sizeof line, f)) {
-            int pid = atoi(line);
-            if (pid > 0 && pid_alive(pid)) { fclose(f); return 1; }
-        }
-        fclose(f);
+/* 1 when this PID's cmdline carries "-D" and the given data-dir path, in either spelling ("-D <path>" or
+ * "-D<path>"). Postgres rewrites the process title of every child ("postgres: checkpointer"), so the -D form
+ * survives only for the postmaster - exactly the process that owns the cluster's main block. A postgres tree
+ * serving a DIFFERENT data dir therefore neither blocks this reap nor is touched by it. */
+static int cmdline_serves_pgdata(const char *dname, const char *pgdata) {
+    char path[256], buf[4096];
+    snprintf(path, sizeof path, "/proc/%s/cmdline", dname);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    int dashD = 0, serves = 0;
+    for (ssize_t i = 0; i < n; ) {
+        const char *tok = buf + i;
+        i += (ssize_t) strlen(tok) + 1;                    /* cmdline tokens are NUL-separated */
+        if (strcmp(tok, "-D") == 0) dashD = 1;
+        if (strstr(tok, pgdata) != NULL) serves = 1;
     }
+    return dashD && serves;
+}
+
+/* Returns the PID (>0) of a live postmaster serving <pgdata>, 0 when none was found, -1 when /proc could not be
+ * read at all. Any non-zero answer means: remove nothing. */
+static int live_owner_present(const char *pgdata) {
     DIR *proc = opendir("/proc");
     if (!proc) return -1;
     struct dirent *de;
+    int live = 0;
     while ((de = readdir(proc)) != NULL) {
         if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        snprintf(path, sizeof path, "/proc/%s/comm", de->d_name);
-        FILE *cf = fopen(path, "r");
-        if (!cf) continue;
-        char comm[64];
-        int found = 0;
-        if (fgets(comm, sizeof comm, cf)) {
-            /* comm is the executable's basename: postgres, postmaster (<=PG9 era) or a postgres backend wrapper */
-            if (strncmp(comm, "postgres", 8) == 0 || strncmp(comm, "postmaster", 10) == 0) found = 1;
-        }
-        fclose(cf);
-        if (found) { closedir(proc); return 1; }
+        if (!comm_is_postgres(de->d_name)) continue;
+        if (cmdline_serves_pgdata(de->d_name, pgdata)) { live = atoi(de->d_name); break; }
     }
     closedir(proc);
-    return 0;
+    return live;
 }
 
 /* Clear the meta entry (under the shim's flock) and unlink the segment file. Returns 0 on success. */
@@ -317,13 +360,49 @@ static int clear_entry(int fd, struct entry *e, int id) {
     return 0;
 }
 
+/* --list: read the table, touch nothing. This is what the manual cleanup path needs when no key was recorded. */
+static int list_table(void) {
+    int fd = open(META_PATH, O_RDONLY);
+    if (fd < 0) { printf("LIST entries=0 table=absent\n"); return 12; }
+    void *map = mmap(NULL, META_SIZE, PROT_READ, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        fprintf(stderr, "PG-SHM-REAP STATFAIL mmap=%s\n", strerror(errno));
+        close(fd);
+        return 13;
+    }
+    struct meta *m = (struct meta *) map;
+    if (flock(fd, LOCK_EX) != 0) {
+        fprintf(stderr, "PG-SHM-REAP STATFAIL flock=%s\n", strerror(errno));
+        close(fd);
+        return 13;
+    }
+    int n = 0;
+    for (int i = 0; i < MAXIPC; i++) {
+        if (m->shm[i].used) {
+            printf("ENTRY key=%d id=%d natt=%d size=%u\n", m->shm[i].key, m->shm[i].id, (int) m->shm[i].natt, m->shm[i].size);
+            n++;
+        }
+    }
+    int table_ok = table_layout_ok(m);
+    flock(fd, LOCK_UN);
+    close(fd);
+    printf("LIST entries=%d table=%s\n", n, table_ok ? "ok" : "unknown-layout");
+    return table_ok ? 0 : 13;
+}
+
 int main(int argc, char **argv) {
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "usage: pg-shm-reap <key> [expected_bytes]\n");
+    if (argc == 2 && strcmp(argv[1], "--list") == 0) return list_table();
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "usage: pg-shm-reap <key> <pgdata> [expected_seg_id] | pg-shm-reap --list\n");
         return 1;
     }
     long want_key = parse_long(argv[1]);
-    long want_bytes = (argc >= 3) ? parse_long(argv[2]) : DEFAULT_BYTES;
+    const char *pgdata = argv[2];
+    long want_id = (argc >= 4) ? parse_long(argv[3]) : -1L;   /* -1 = no expected id given */
+    if (pgdata[0] != '/') {
+        fprintf(stderr, "PG-SHM-REAP BAD ARGUMENT key=%ld: pgdata must be an absolute path - it is the live-owner witness, not a label\n", want_key);
+        return 1;
+    }
 
     int fd = open(META_PATH, O_RDWR);
     if (fd < 0) {
@@ -336,7 +415,7 @@ int main(int argc, char **argv) {
         close(fd);
         return 13;
     }
-    struct meta *m = (struct meta *)map;
+    struct meta *m = (struct meta *) map;
     if (flock(fd, LOCK_EX) != 0) {   /* never read or change the table without the shim's lock */
         fprintf(stderr, "PG-SHM-REAP STATFAIL key=%ld flock=%s\n", want_key, strerror(errno));
         close(fd);
@@ -344,12 +423,12 @@ int main(int argc, char **argv) {
     }
     struct entry *hit = NULL;
     for (int i = 0; i < MAXIPC; i++) {
-        if (m->shm[i].used && (long)m->shm[i].key == want_key) { hit = &m->shm[i]; break; }
+        if (m->shm[i].used && (long) m->shm[i].key == want_key) { hit = &m->shm[i]; break; }
     }
     if (!hit) {
-        /* No entry for this key: verify the id range too, so a key that the shim simply never served cannot
-         * hide behind a corrupt table. next_shm_id out of range means the layout is not ours to interpret. */
-        int table_ok = (m->next_shm_id > 0 && m->next_shm_id <= MAXIPC);
+        /* No entry for this key: report the table's state too, so a key the shim simply never served is not
+         * confused with a table whose layout is not ours to interpret. */
+        int table_ok = table_layout_ok(m);
         flock(fd, LOCK_UN);
         printf("NOTFOUND key=%ld id=0 natt=0 size=0 table=%s\n",
                want_key, table_ok ? "ok" : "unknown-layout");
@@ -357,50 +436,70 @@ int main(int argc, char **argv) {
         return 12;
     }
     int id = hit->id;
-    int natt = (int)hit->natt;
+    int natt = (int) hit->natt;
     unsigned size = hit->size;
-    flock(fd, LOCK_UN);
 
-    int stale_count = 0;
-    if (natt != 0) {  /* the counter alone is not a witness after a SIGKILL: cross-check for a live owner */
-        int live = live_owner_present(id);
-        if (live != 0) {
-            printf("HELD key=%ld id=%d natt=%d size=%u live-owner=%d\n", want_key, id, natt, size, live);
+    /* BLOCKER 1 (CRITIC-PG-LOCAL-RECOVER finding 1): orphanhood is proven here or nowhere. The witness runs for
+     * EVERY candidate, whatever natt reads - natt==0 is the normal state of a LIVE cluster's own recorded key on
+     * this shim (shmdt decrements an arbitrary entry), so "natt==0 therefore free" was the hazard. The witness
+     * runs while the flock is held; the lock is released before shmctl() because the shim takes the same flock
+     * on its own fd, and flock() would deadlock this process on a second fd. */
+    int live = live_owner_present(pgdata);
+    if (live != 0) {
+        printf("HELD key=%ld id=%d natt=%d size=%u live-owner=%d reason=%s\n", want_key, id, natt, size, live,
+               live > 0 ? "postmaster-serves-this-pgdata" : "proc-unreadable");
+        fprintf(stderr, "PG-SHM-REAP HELD: %s, so key=%ld is not proven orphaned and nothing was removed.\n",
+                live > 0 ? "a live postmaster serves this data dir" : "/proc could not be read", want_key);
+        flock(fd, LOCK_UN);
+        close(fd);
+        return 11;
+    }
+    if (flock(fd, LOCK_EX) == 0) {   /* the entry must still be the one the witness was run against */
+        int unchanged = hit->used && (long) hit->key == want_key && hit->id == id && hit->size == size;
+        flock(fd, LOCK_UN);
+        if (!unchanged) {
+            printf("HELD key=%ld id=%d natt=%d size=%u reason=table-changed\n", want_key, id, natt, size);
             close(fd);
-            return 11;   /* a live process owns it, or /proc could not be consulted: never remove */
+            return 11;
         }
-        stale_count = 1;  /* natt>0 with no live owner: the counter of a killed attacher */
+    }
+    if (want_id >= 0 && (long) id != want_id) {
+        printf("HELD key=%ld id=%d natt=%d size=%u reason=id-mismatch expected-id=%ld\n",
+               want_key, id, natt, size, want_id);
+        close(fd);
+        return 11;
     }
     if (!seg_exists(id)) {
         if (clear_entry(fd, hit, id) != 0) { close(fd); return 1; }
-        printf("REAPED key=%ld id=%d natt=%d size=%u half-torn=1 stale-count=%d\n", want_key, id, natt, size, stale_count);
+        printf("REAPED key=%ld id=%d natt=%d size=%u half-torn=1 orphan-proof=no-live-postmaster-for:%s\n",
+               want_key, id, natt, size, pgdata);
         close(fd);
         return 0;
-    }
-    if (want_bytes != DEFAULT_BYTES && (long)size != want_bytes) {
-        /* Not a size we recognise as this cluster's block: leave it for a human to name. */
-        printf("HELD key=%ld id=%d natt=%d size=%u\n", want_key, id, natt, size);
-        close(fd);
-        return 11;
     }
     errno = 0;
     if (shmctl(id, IPC_RMID, NULL) != 0) {
         printf("RMIDFAIL key=%ld id=%d natt=%d size=%u errno=%d (%s)\n",
                want_key, id, natt, size, errno, strerror(errno));
-        fprintf(stderr, "PG-SHM-REAP MANUAL STEP: LD_PRELOAD=%s/pg-local shim free %d\n", SHIM_DIR, id);
+        if (want_id >= 0)
+            fprintf(stderr, "PG-SHM-REAP MANUAL STEP: LD_PRELOAD=%s/shim.so %s %ld %s %ld\n",
+                    SHIM_DIR, argv[0], want_key, pgdata, want_id);
+        else
+            fprintf(stderr, "PG-SHM-REAP MANUAL STEP: LD_PRELOAD=%s/shim.so %s %ld %s\n",
+                    SHIM_DIR, argv[0], want_key, pgdata);
         close(fd);
         return 1;
     }
     if (clear_entry(fd, hit, id) != 0) { close(fd); return 1; }
-    printf("REAPED key=%ld id=%d natt=%d size=%u\n", want_key, id, natt, size);
+    printf("REAPED key=%ld id=%d natt=%d size=%u orphan-proof=no-live-postmaster-for:%s\n",
+           want_key, id, natt, size, pgdata);
     close(fd);
     return 0;
 }
 
 PG_SHM_REAP_EOF
   fi
-  gcc -O2 -o "$ROOT/pg-shm-reap" "$ROOT/pg-shm-reap.c" \
-    || fail "cannot compile $ROOT/pg-shm-reap (gcc is already required for shim.so)"
+  gcc -O2 -o "$bin" "$src" \
+    || fail "cannot compile $bin (gcc is already required for shim.so)"
 }
 
 init_cluster() {
@@ -523,40 +622,75 @@ pg_pid_is_postmaster() {  # one arg: the pid from the pidfile. 0 when the pid is
   return 2
 }
 
-computed_pg_shm_key() {  # Postgres's own IPCKey(path) (port/shm/pg_shm.c: djb2 over the data-dir path, folded
-  # into the SysV legal range), computed in pure bash - no bc/python dependency. $PGDATA's SysV key is derived
-  # from the data-directory path ALONE: `pg_ctl start` computes it on the fly (PGSharedMemoryPrepare), so a
-  # crash that wiped postmaster.pid leaves NO record of the key anywhere. `ensure` must therefore reap both
-  # the key recorded in a stale pidfile AND this deterministic one - both are $PGDATA's own keys.
-  local path="$PGDATA" key=0 i ch h
-  for (( i=0; i<${#path}; i++ )); do
-    ch="${path:i:1}"
-    printf -v h '%x' "'$ch"          # codepoint as hex digits (no 0x prefix: bash 16# needs bare digits)
-    key=$(( key * 33 + 16#$h ))
-  done
-  key=$(( key & 0x3FFFFFFF ))
-  [ "$key" -ge $((0x20000000)) ] && key=$(( key - 0x40000000 ))   # hex needs $(( )): [ -ge 0x... ] is not an integer literal
-  echo "$key"
+# BLOCKER 2 (CRITIC-PG-LOCAL-RECOVER finding 2): the "computed IPCKey" fallback is DELETED, not emended. What PG
+# really records on postmaster.pid line 7 was measured (3123211 for $PGDATA); no djb2-family hash of the data-dir
+# path produces it (the deleted code computed 36548486, a key the shim table never served, so the fallback always
+# resolved to NOTFOUND while the docs promised it would rescue a lost pidfile). The honest version reads the key
+# from PG's own record and KEEPS a copy of that record, so a missing pidfile still leaves a real recorded key -
+# and says out loud when no record exists.
+SHM_KEY_RECORD="$ROOT/pg-shm-keys"   # durable "<key> <segment-id> <utc>" lines, newest last
+
+record_shm_key() {  # no args. Copies postmaster.pid line 7 (key + segment id) into SHM_KEY_RECORD so that losing
+  # postmaster.pid does not leave orphan cleanup with no key at all. Called on every cleanup_stale - live cluster
+  # or stale pidfile - and again after a successful `ensure`. Consecutive duplicates are skipped. It never fails
+  # a caller: while the pidfile exists it is the primary source, and a data dir wiped together with its pidfile
+  # and its record has no recoverable key from anywhere, which cleanup_stale names instead of guessing.
+  local pidfile="$PGDATA/postmaster.pid" line key seg prev
+  [ -f "$pidfile" ] || return 0
+  line="$(read_pid_line "$pidfile" 7)"
+  key="$(printf '%s' "$line" | awk '{print $1}')"
+  seg="$(printf '%s' "$line" | awk '{print $2}')"
+  is_whole_number "$key" || return 0
+  prev="$(tail -n 1 "$SHM_KEY_RECORD" 2>/dev/null | awk '{print $1" "$2}')"   # compare key+id only, not the stamp
+  [ "$prev" = "$key $seg" ] && return 0
+  printf '%s %s %s\n' "$key" "$seg" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$SHM_KEY_RECORD" 2>/dev/null || return 0
 }
 
-cleanup_stale() {  # the idempotent pre-flight. Safe by construction: every branch either witnesses an orphan
-  # (dead pid AND no live postmaster for this PGDATA) or refuses to act and names why. Runs before any wait,
-  # and never while a live postmaster serves $PGDATA.
+recorded_shm_key() {  # echoes "<key> <segment-id>" from the newest usable record, or nothing at all.
+  local line key seg
+  [ -f "$SHM_KEY_RECORD" ] || return 0
+  line="$(tail -n 1 "$SHM_KEY_RECORD" 2>/dev/null)"
+  key="$(printf '%s' "$line" | awk '{print $1}')"
+  seg="$(printf '%s' "$line" | awk '{print $2}')"
+  is_whole_number "$key" || return 0
+  printf '%s %s\n' "$key" "$seg"
+}
+
+cleanup_stale() {  # the idempotent pre-flight. Safe by construction: every branch either PROVES the orphanhood
+  # (no live postmaster serves $PGDATA - checked in every branch, including the no-pidfile one) or refuses to act
+  # and names why. Runs before any wait, and never reaps while a live postmaster serves $PGDATA. The key it may
+  # free is always a key PostgreSQL itself recorded - never a derived guess.
   build_reap_helper
   local pidfile="$PGDATA/postmaster.pid"
+  record_shm_key                        # keep what PG recorded, whether the cluster is live or the pidfile is stale
   if [ ! -f "$pidfile" ]; then
-    # No pidfile at all (e.g. the crash also cost us the record): still reap $PGDATA's computed key if an
-    # orphan of it sits in the shim table, so `pg_ctl start` cannot map a stale segment.
-    local ckey; ckey="$(computed_pg_shm_key)"
-    reap_pg_shm "$ckey" "computed key of $PGDATA (no pidfile to record it)"
+    # Finding 2, honest version: with no pidfile, the only key this script knows is the copy of PG's own record
+    # made by record_shm_key. There is no computed fallback and no claim of one. The live check runs FIRST here -
+    # it used to be skipped in this branch (pg-local.sh:549-552 at ac87517), which is how a directly-invoked reap
+    # could have destroyed a live cluster's block.
+    local live_pid
+    if live_pid="$(pg_live_for_pgdata)"; then
+      echo "PG NOTE: no postmaster.pid, but a live postmaster (pid $live_pid) serves $PGDATA - nothing reaped"
+      return 0
+    fi
+    local rec key seg
+    rec="$(recorded_shm_key)"
+    if [ -n "$rec" ]; then
+      key="${rec%% *}"; seg="${rec##* }"
+      reap_pg_shm "$key" "key recorded earlier for $PGDATA (no pidfile; $SHM_KEY_RECORD)" "$seg"
+    else
+      echo "PG NOTE: no postmaster.pid and no record in $SHM_KEY_RECORD - the SysV key PostgreSQL used for $PGDATA is unknown, so no orphan can be identified automatically. If the start below dies on a stale shared-memory block: 'bash ${BASH_SOURCE[0]} shm-list' to see the shim's segments, then 'bash ${BASH_SOURCE[0]} reap-shm <key> <segment-id>' to free one (it refuses anything a live postmaster still serves)."
+    fi
     return 0
   fi
-  local pid datadir shmkey
+  local pid datadir shmkey shmseg
   pid="$(read_pid_line "$pidfile" 1)"
   datadir="$(read_pid_line "$pidfile" 2)"
-  # Last line: the SysV key of the postmaster's main block. PG18 records "<key> <dsm-segment-id>" on this
-  # line and appends a trailing "ready" marker; take the first token of line 7, whatever the layout is.
+  # Last line: the SysV key of the postmaster's main block AND the segment id it maps to. PG18 records
+  # "<key> <segment-id>" on this line and appends a trailing "ready" marker; take the two tokens of line 7,
+  # whatever the layout is. Both are passed to the reaper: the id must agree with the table entry.
   shmkey="$(read_pid_line "$pidfile" 7 | awk '{print $1}')"
+  shmseg="$(read_pid_line "$pidfile" 7 | awk '{print $2}')"
   if ! is_whole_number "$pid"; then
     fail "postmaster.pid line 1 is not a PID ('$pid'): refusing to act on a pidfile I cannot read - confirm no postgres -D $PGDATA is running, then remove $pidfile manually"
   fi
@@ -576,41 +710,59 @@ cleanup_stale() {  # the idempotent pre-flight. Safe by construction: every bran
   if [ "$role_rc" -eq 2 ]; then
     fail "pid $pid in $pidfile is alive but is NOT a postgres postmaster (recycled PID?): refusing to delete the pidfile - confirm no postgres -D $PGDATA is running, then remove $pidfile manually"
   fi
-  # role_rc 0 (pid alive and really this postmaster - cannot happen with no live witness, kept defensive)
-  # or 1 (pid gone): the pidfile is stale. Reap $PGDATA's orphan FIRST: a fresh postmaster must never map a
-  # segment the dead one left.
+  # role_rc 0 (pid alive and really this postmaster - cannot happen with no live witness, kept defensive) refuses;
+  # role_rc 1 (pid gone) is the stale case, handled below.
   if [ "$role_rc" -eq 0 ]; then
     echo "PG NOTE: pid $pid is alive as a postgres but no -D $PGDATA witness was found - leaving $pidfile in place"
     return 0
   fi
-  local ckey; ckey="$(computed_pg_shm_key)"
-  reap_pg_shm "$shmkey" "key recorded in stale $pidfile"
-  reap_pg_shm "$ckey" "computed key of $PGDATA"
+  # role_rc 1: the pid is gone AND no live postmaster serves $PGDATA - the segment the dead one left is a proven
+  # orphan, and it must be gone before a fresh postmaster maps a block of its own. Only the recorded key is
+  # touched; the helper re-checks live ownership and the recorded segment id before it removes anything.
+  reap_pg_shm "$shmkey" "key recorded in stale $pidfile" "$shmseg"
   rm -f "$pidfile" && echo "PG NOTE: removed stale $pidfile (pid $pid is dead, no live postmaster serves $PGDATA)" \
     || fail "cannot remove stale $pidfile: remove it manually (no postgres -D $PGDATA is running), then re-run"
 }
 
-reap_pg_shm() {  # two args: key to free (may be empty -> skip), and a human label for messages.
-  # Frees ONLY an orphaned segment of THAT key in the shim's table: natt != 0 is refused by the helper itself
-  # (exit 11), keys not listed are never looked at. rc 12 (no entry for the key) means "nothing to do" here;
-  # rc 11 is a named HELD state; rc 1 is the helper's own failure and gets the manual step repeated verbatim.
-  local key="$1" label="$2" out rc line
+run_reaper() {  # args: <key> [segment id]. Sets REAP_OUT (helper output) and REAP_RC (helper exit code).
+  # Two globals on purpose: the caller needs both the machine line and the code, and the call must be repeatable.
+  if [ -n "${2:-}" ] && is_whole_number "$2"; then
+    REAP_OUT="$("$ROOT/pg-shm-reap" "$1" "$PGDATA" "$2" 2>&1)"; REAP_RC=$?
+  else
+    REAP_OUT="$("$ROOT/pg-shm-reap" "$1" "$PGDATA" 2>&1)"; REAP_RC=$?
+  fi
+}
+
+reap_pg_shm() {  # args: <key> [human label] [segment id PG recorded for that key]. Empty key -> skip.
+  # Frees ONLY a segment of THAT key in the shim's table, and only after the helper proves the orphanhood: the
+  # live-owner witness runs whatever natt says (exit 11 when it cannot prove it), and a recorded segment id is
+  # matched against the table entry. Keys not named are never looked at. rc 12 = no entry for the key = nothing
+  # to do; rc 11 = the named HELD state; rc 1 = the helper's own failure, answered with the manual command the
+  # helper itself printed rather than a second blind attempt.
+  local key="$1" label="${2:-key $1}" segid="${3:-}" out rc line
   [ -z "$key" ] && return 0
   if ! is_whole_number "$key"; then
     echo "PG NOTE: $label is not a number ('$key') - cannot reap it; nothing else touched"
     return 0
   fi
-  out="$("$ROOT/pg-shm-reap" "$key" 2>&1)"; rc=$?
-  line="$(printf '%s\n' "$out" | head -1)"
+  run_reaper "$key" "$segid"
+  out="$REAP_OUT"; rc="$REAP_RC"; line="$(printf '%s\n' "$out" | head -1)"
+  if [ "$rc" -eq 11 ] && [ -n "$segid" ] && printf '%s' "$line" | grep -q 'reason=id-mismatch'; then
+    # The id PG recorded is no longer the id on the entry that carries this key. That is expected bookkeeping
+    # drift, not evidence of a live owner: shim.c meta() resets its id counter to 1 whenever it loads a table
+    # whose counter passed MAXIPC, so ids are re-issued (measured: ids 2-6 alongside ids up to 65). Orphanhood
+    # was already proven by the caller (dead pidfile pid AND no live postmaster serves $PGDATA), so the same
+    # key is retried with no expected id - the live-owner witness and the key scoping are unchanged.
+    echo "PG NOTE: $label: recorded segment id $segid is not the id on the entry for this key - retrying the same key with no expected id (orphanhood already proven, live-owner check unchanged)"
+    run_reaper "$key" ""
+    out="$REAP_OUT"; rc="$REAP_RC"; line="$(printf '%s\n' "$out" | head -1)"
+  fi
   case "$rc" in
     0)  echo "PG NOTE: orphaned SysV segment freed - $label: $line" ;;
-    11) echo "PG NOTE: SysV segment HELD by a live attach - $label: $line (left untouched, as required)" ;;
+    11) echo "PG NOTE: SysV segment HELD, orphanhood not proven - $label: $line (nothing removed, as required)" ;;
     12) : ;;  # no segment for this key: nothing to reap
     1)  echo "PG NOTE: reaper failed - $label: $line"
-        if ! "$ROOT/pg-shm-reap" "$key" 2>&1 >/dev/null; then
-          local id; id="$(printf '%s' "$line" | sed -n 's/.*id=\([0-9]*\).*/\1/p')"
-          fail "orphaned SysV segment of $label cannot be freed automatically: run 'LD_PRELOAD=$ROOT/shim.so $ROOT/pg-shm-reap $key' manually${id:+ (segment id $id)}"
-        fi ;;
+        fail "orphaned SysV segment of $label cannot be freed automatically: run 'bash ${BASH_SOURCE[0]} reap-shm $key${segid:+ $segid}' by hand - it prints the helper's verdict and removes nothing unless no live postmaster serves $PGDATA" ;;
     *)  echo "PG NOTE: unexpected reaper rc=$rc - $label: $line" ;;
   esac
   return 0
@@ -646,12 +798,25 @@ case "${1:-status}" in
       wait_pg_accepting || fail "127.0.0.1:$PGPORT listens but pg_isready never reported accepting connections within ${PG_READY_TIMEOUT_S}s: the cluster is not usable for SQL (see $PGDATA/pg.log)"
     fi
     ensure_db || fail "127.0.0.1:$PGPORT is accepting but role '$PGSCRATCH_ROLE' / database '$PGSCRATCH_DB' provisioning FAILED above - scratch identity not created (see $PGDATA/pg.log)"
+    record_shm_key                   # the key+segment id this running postmaster recorded is kept for later crashes
     echo "PG UP 127.0.0.1:$PGPORT" ;;
   run)
     build_shim && init_cluster
     exec runuser -u pgtest -- "$PGBIN/postgres" -D "$PGDATA" -p "$PGPORT" \
       -c listen_addresses=127.0.0.1 -c dynamic_shared_memory_type=sysv \
       -c max_wal_senders=0 -c max_parallel_workers=0 -c shared_buffers=32MB ;;
+  reap-shm)  # manual orphan free, <key> [segment-id]: the SAME proof the automatic path requires (live-owner
+             # witness scoped to -D $PGDATA, recorded-id agreement), so running it against a live cluster is safe:
+             # it answers HELD and removes nothing. Exit code is the helper's (0 reaped, 11 held, 12 not found).
+    shift
+    [ $# -ge 1 ] || { echo "usage: pg-local.sh reap-shm <key> [segment-id]"; exit 2; }
+    build_reap_helper
+    "$ROOT/pg-shm-reap" "$1" "$PGDATA" ${2:+"$2"}
+    ;;
+  shm-list)  # read-only dump of the shim's segment table (key id natt size per entry): what the manual path needs
+    build_reap_helper
+    "$ROOT/pg-shm-reap" --list
+    ;;
   stop)
     runuser -u pgtest -- "$PGBIN/pg_ctl" -D "$PGDATA" stop -m fast ;;
   dsn)

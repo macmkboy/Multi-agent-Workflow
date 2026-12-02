@@ -1,0 +1,140 @@
+== bash -n (tools + fixtures) ==
+  bash -n bootstrap-tdd.sh: 0
+  bash -n check.sh: 0
+  bash -n pg-local.sh: 0
+  bash -n fixtures/db_existence.sh: 0
+  bash -n fixtures/fixture_lib.sh: 0
+  bash -n fixtures/node_fail_closed.sh: 0
+  bash -n fixtures/precedence.sh: 0
+  bash -n fixtures/ts_local_compiler.sh: 0
+bash -n (tools + fixtures): 0
+== fixture inventory covers every file in fixtures/ ==
+  the ONE declaration, read by both this coverage stage and the fixture runner:
+    FIXTURE_HELPERS (sourced, never run) = fixture_lib.sh
+    derived inventory (executed)         = db_existence
+node_fail_closed
+precedence
+ts_local_compiler
+  every file under fixtures/ is a declared helper or a top-level *.sh fixture, and every fixture was reached
+fixture inventory covers every file in fixtures/: 0
+== no foreign project names ==
+  clean bootstrap-tdd.sh
+  clean bootstrap-tdd-README.md
+  clean fixtures/db_existence.sh
+  clean fixtures/fixture_lib.sh
+  clean fixtures/node_fail_closed.sh
+  clean fixtures/precedence.sh
+  clean fixtures/ts_local_compiler.sh
+  exclusions, declared rather than hidden:
+  - only the path shape tasks/<run-id>/ (this repo's own provenance links, e.g.
+    tasks/20261201-equityscout-tdd-replication/...): the shape is blanked out first and the REST
+    of the line is still scanned, so a line carrying the run id together with a genuine foreign
+    reference is still caught (CRITIC-BOOTSTRAP-R4 finding 5);
+  - check.sh itself, which has to name the four strings in order to search for them;
+  - pg-local.sh, this harness's scratch-cluster control script: never shipped into a
+    generated repo, and its scratch identity predates this tool (knowledge/local-postgres.md).
+no foreign project names: 0
+== fixture scratch cluster (pg-local ensure) ==
+  attempt 1/4: timeout 90s bash pg-local.sh ensure
+    PG NOTE: orphaned SysV segment freed - key recorded in stale /workspace/.local/pgdata/postmaster.pid: REAPED key=3123211 id=13 natt=0 size=56 orphan-proof=no-live-postmaster-for:/workspace/.local/pgdata
+    PG NOTE: removed stale /workspace/.local/pgdata/postmaster.pid (pid 8998 is dead, no live postmaster serves /workspace/.local/pgdata)
+    PG UP 127.0.0.1:5433
+    PG UP 127.0.0.1:5433
+    confirmed UP via pg-local.sh status
+fixture scratch cluster (pg-local ensure): 0
+== fixture db_existence ==
+  ok   scaffold succeeds (exit 0)
+  -- run 1: resolved database does not exist, network poisoned --
+    gate| == ruff check (.) ==
+    gate| ruff check (.): 0
+    gate| == ruff format --check (.) ==
+    gate| ruff format --check (.): 0
+    gate| test DB: DSN resolved by uv run --no-sync python -m dsn_env
+    gate| test DB: server 127.0.0.1:5433 accepting connections (pg_isready rc=0; listening is not the same as existing)
+    gate| test DB: dbgate_fix3_test NOT FOUND on 127.0.0.1:5433 (role dbgate_fix3 does not exist on the scratch cluster)
+    gate| pytest: SKIPPED (its scratch database dbgate_fix3_test does not exist; provisioning it is the fix, weakening this stage is not)
+    gate| NOT DONE: check.sh exit 1 - see failures above
+  ok   absent database exits 1 (exit 1)
+  ok   DSN resolved with no driver install
+  ok   probe names the database and endpoint
+  ok   provisioning command is printed
+  ok   admin role described as a role name, not a credential
+  ok   pytest is skipped rather than run blind
+  ok   an absent database is never DONE
+  ok   provisioning the throwaway role and database succeeds (exit 0)
+  -- run 2: same poisoned network, database now exists --
+    gate| == ruff check (.) ==
+    gate| ruff check (.): 0
+    gate| == ruff format --check (.) ==
+    gate| ruff format --check (.): 0
+    gate| test DB: DSN resolved by uv run --no-sync python -m dsn_env
+    gate| test DB: server 127.0.0.1:5433 accepting connections (pg_isready rc=0; listening is not the same as existing)
+    gate| test DB: dbgate_fix3_test EXISTS on 127.0.0.1:5433 as role dbgate_fix3 (psql select 1 -> 1)
+    gate| == pytest (.) ==
+    gate| pytest (.): 0
+    gate| DONE: check.sh exit 0
+  ok   probe reports the database EXISTS
+  ok   the suite ran
+  ok   existing database exits 0 (exit 0)
+  ok   the gate prints the DONE verdict
+db_existence: assertions green
+fixture db_existence: 0
+== fixture node_fail_closed ==
+  ok   scaffold of the test-less package succeeds (exit 0)
+  ok   node package with no test script exits 1 (exit 1)
+  ok   it names the reason
+  ok   it prints the NOT DONE verdict
+  ok   it is not dressed up as done
+  ok   scaffold of the wired package succeeds (exit 0)
+  ok   node package wired to node --test exits 0 (exit 0)
+  ok   the test stage ran and passed
+  ok   it prints the DONE verdict
+node_fail_closed: assertions green
+fixture node_fail_closed: 0
+== fixture precedence ==
+  ok   case A (no flag, no env) runs (exit 0)
+  ok   case A derives database and role from the repo name
+  ok   case A cites derivation as the source
+  ok   case B (env only) runs (exit 0)
+  ok   case B takes the env pair
+  ok   case B cites the env as the source
+  ok   case C (flag only) runs (exit 0)
+  ok   case C takes the flag pair
+  ok   case C cites the flag as the source
+  ok   case D (flag AND env) runs (exit 0)
+  ok   case D the flag pair wins
+  ok   case D the env pair does not win
+  ok   case D no env source is cited
+  ok   case E writes the repo (exit 0)
+  ok   case E the written DSN rule carries the flag role
+  ok   case E the written DSN rule carries the flag database
+  ok   case E the written DSN rule ignores the env pair
+  ok   case E the generated gate parses
+precedence: assertions green
+fixture precedence: 0
+== fixture ts_local_compiler ==
+  ok   scaffold of the TS package succeeds (exit 0)
+  ok   TS package with no repo-local compiler exits 1 (exit 1)
+  ok   the red stage is named
+  ok   the gate says it will not fetch a compiler
+  ok   no registry error means no fetch was attempted
+  ok   no refused proxy connection was attempted
+  ok   no DNS failure was attempted
+  ok   the generated gate contains no npx command (npx appears only inside prose)
+  ok   scaffold of the second TS package succeeds (exit 0)
+  ok   TS package with a repo-local compiler exits 0 (exit 0)
+  ok   it prints the DONE verdict
+  ok   the repo-local compiler received --project
+  ok   the repo-local compiler received --noEmit
+  ok   the repo-local compiler received the tsconfig path
+ts_local_compiler: assertions green
+fixture ts_local_compiler: 0
+== no fixture scratch left behind ==
+  clean: nothing left inside /workspace/_scratch_boot_tdd and no _scratch_boot* tree in /workspace
+    (expected root /workspace/_scratch_boot_tdd plus one parent per fixture: db_existence
+node_fail_closed
+precedence
+ts_local_compiler)
+no fixture scratch left behind: 0
+DONE: tools/check.sh exit 0
+CHECKSH_EXIT=0
