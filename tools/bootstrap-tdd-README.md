@@ -309,12 +309,24 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
   not a hard wall-clock guarantee (TOOLS-GATE4F, CRITIC-TOOLS-GATE4R warn 4). The 4 x 90 s gate-level
   retry below is kept as defense-in-depth, not as the fix.
   Three genuinely cold boots (cluster fully stopped between each) all exited 0 on attempt 1 in this run.
-- Scratch root is now an exact path, not a basename pattern. `scratch_root_ok` accepts a root only if it
-  is the declared root or a descendant of it, sits directly inside `SCRATCH_PARENT_DIR` (which is derived
-  from the default root, so an override cannot move it), and still matches the `_scratch_boot*` namespace.
-  A fixture that re-roots its scratch into another directory - even one whose basename still matches the
-  namespace - is refused before anything is created, so its debris can no longer hide from the leftover
-  stage. `no_scratch_leftovers` now scans both the declared root's contents and every namespace sibling.
+- Scratch root is an exact path, not a basename pattern. `scratch_root_ok` accepts exactly the declared root -
+  nothing deeper - which must itself sit directly inside `SCRATCH_PARENT_DIR` (derived from the default root,
+  so an override cannot move it) and still match the `_scratch_boot*` namespace. The wording here used to say
+  "the declared root or a descendant of it", but the `SCRATCH_PARENT_DIR` depth rule already rejected every
+  descendant, so the README described a permission the guard did not grant; TOOLS-GATE5 corrected the claim
+  rather than loosening the guard. A fixture that re-roots its scratch into another directory - even one whose
+  basename still matches the namespace - is refused before anything is created, so its debris can no longer
+  hide from the leftover stage. `no_scratch_leftovers` scans both the declared root's contents and every
+  namespace sibling, and names a namespace entry that is a symlink rather than listing what it points at.
+- Scratch is never created through a symlink (TOOLS-GATE5, closing the note CRITIC-TOOLS-GATE3 finding 2 owed
+  forward). Before `scratch_make` creates anything, `scratch_symlink_free` refuses - by name, printing the link
+  and its target - a scratch root or a fixture's scratch child that is a symlink, or any scratch path with a
+  symlinked component above it. `scratch_declared_location` then asks the filesystem (`cd … && pwd -P`) where a
+  created directory actually is and refuses if it is not directly inside its declared parent. A symlink found
+  among a fixture parent's stale entries is named, removed as a link only (`rm` never follows a symlink
+  operand), the rest of the sweep runs so the refusal leaves no debris, and the fixture fails instead of
+  running through it. No path is dereferenced to make it look contained: the refusal is printed and nothing is
+  created at the link's target.
 - One declaration for helpers. `FIXTURE_HELPERS` (in `tools/fixtures/fixture_lib.sh`) is the single place
   that names files under `fixtures/` that are sourced, never run; both the inventory stage and the fixture
   runner read it. A README or shared helper placed in `fixtures/` is legitimate once declared there, an
