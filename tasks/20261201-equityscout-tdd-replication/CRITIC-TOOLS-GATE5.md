@@ -68,3 +68,30 @@
 ## Closing (gate self-certification for this review)
 
 I ran every check myself: 5 new-code plant scenarios (child link, override root link, stale-entry link, leftover stage, declared-location direct/in-flow including dangling), the HEAD~1 A/B reproduction proving the old library accepted the identical plant with scratch landing physically outside the declared parent, `bash tools/check.sh` (exit 0 personally, 10/10 stages, guard fixture auto-registered green with 15 assertions, bash -n 9/9, FIXTURE_HELPERS single declaration intact, no-foreign-names clean), planted-link leftover-stage run (correctly red, names the link, never lists through it), and 5433 left UP+provisioned with no other cluster touched. Gates applied to the review: verification-before-verdict (nothing taken from builder logs — TOOLS-GATE5-STATUS.md never opened), error-handling scrutiny (named refusals verified), gate 8 posture (W-1 treated as a real hole, not cosmetic). Blockers: 1 (README wording uncommitted at HEAD). Warnings: 3 (dotfile sweep gap, sweep-count overcount, keeper flakiness). Verdict FAIL. No commits, no pushes made.
+
+---
+
+# ADDENDUM — blocker closure re-check (2026-12-02, cheap confirmation only)
+
+Re-checked per instruction, no heavy cluster runs (the harness SIGKILLs postmasters started in ephemeral tool calls).
+
+| Item | Command | Result |
+|---|---|---|
+| Fix commit present | `git log --oneline -3` | `fe28933` (my FAIL record), `50c3478` (README wording fix), `f68c665` (guard) — order as claimed |
+| False claim removed from HEAD README | `git show HEAD:tools/bootstrap-tdd-README.md \| grep -n 'descendant\|declared root'` | Line 312 now reads "accepts **exactly the declared root - nothing deeper**". The only surviving occurrence of "the declared root or a descendant of it" is at lines 315-316, inside an explicitly retrospective sentence ("The wording here used to say … the README described a permission the guard did not grant; TOOLS-GATE5 corrected the claim rather than loosening the guard") — historical framing, not a promise. No forward-looking descendant claim remains anywhere in HEAD. |
+| HEAD matches verified behaviour | compared to my own probes (A-1..A-6) + `scratch_root_ok` accepting only the exact declared string | Text and behaviour agree: exact declared root, directly inside `SCRATCH_PARENT_DIR`, `_scratch_boot*` namespace; leftover stage names links rather than listing through them |
+| Working tree | `git status --short` | No tracked modification left dangling; the previously-uncommitted ` M tools/bootstrap-tdd-README.md` is now committed as 50c3478 |
+
+**Blocker B-3/C-2: CLOSED (builder rebuttal accepted — evidence is the commit itself plus my independent grep of HEAD).**
+
+## Final verdict
+
+**PASS.** The unit's sole blocker (README carrying the false "declared root or a descendant of it" claim at HEAD) is closed by commit 50c3478, independently confirmed above. All other rows stand as originally verified by me in this review: five independent symlink-escape reproductions (planted scratch child, symlinked scratch root via override, symlink among stale parent entries with link-only removal and untouched target, leftover-stage naming instead of listing through a link, and `pwd -P` declared-location refusals incl. dangling links), `scratch_make_rollback` leaving no scratch debris, the HEAD~1 A/B proving the old library genuinely accepted the identical plant with scratch physically outside the declared parent, the dead descendant branch removed, and `bash tools/check.sh` personally run green (exit 0, 10/10 stages, bash -n 9/9, scratch_symlink_guard auto-registered green with 15 assertions, FIXTURE_HELPERS still the single declaration, no-foreign-names clean, warm 5433 green, leftover stage clean) and correctly red when a linked scratch root was planted.
+
+## Follow-ups to carry (warns, NOT blockers)
+
+- **W-1 (gate 8/12):** hidden/dotfile leftovers evade the stale sweep — `find -mindepth 1 -maxdepth 1` lists them but `rm -rf "$SCRATCH_PARENT"/*` cannot remove them, so a refusal can leave a `_scratch_boot*` entry that a later `no_scratch_leftovers` stage names as debris. Sweep should match what it lists (`find … -exec rm -rf {} +`).
+- **W-2:** the "swept N stale entr(y|ies)" message counts the pre-removal listing, so it overcounts by the removed links; it should report what was actually swept.
+- **W-3 → dedicated unit (gate 12/14, reaper lane):** recurring F6 SysV shim-table exhaustion observed in-session — `/tmp/sysvshm` measured at 63/64 entries of `natt=0` orphans with repeated `could not get shared memory segment: No space left on device` startup failures, recoverable only by freeing segments (full table reset was needed for sustained recovery). Needs a reclaim unit in shim.c/pg-local.sh (periodic or on-ENOSPC orphan reclaim honouring the live-owner proof), designed together with the F1 duplicate-id hazard it ties into (id reuse across half-torn table entries).
+
+No commits, no pushes made by this re-check. 5433 left as found; no cluster was otherwise touched.
