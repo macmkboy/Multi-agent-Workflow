@@ -327,6 +327,22 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
   operand), the rest of the sweep runs so the refusal leaves no debris, and the fixture fails instead of
   running through it. No path is dereferenced to make it look contained: the refusal is printed and nothing is
   created at the link's target.
+- The stale sweep removes exactly what it lists (FIXTURES-RESIDUALS W-1/W-2, CRITIC-TOOLS-GATE5 warns 1-2).
+  It used to list with `find -mindepth 1 -maxdepth 1` and remove with `"$SCRATCH_PARENT"/*`, and a glob cannot
+  see a name that starts with a dot: a `.hidden` leftover was counted as swept, survived, made the rollback's
+  `rmdir` fail on a non-empty parent, and left a `_scratch_boot*` entry for the gate's own leftover stage to
+  name. One `find … -exec rm -rf {} +` now does both, the printed number is `listed - left` measured from the
+  parent after the sweep (so a link removed by name is never counted as swept), and a sweep that leaves
+  anything behind is a named FAIL that fails the fixture rather than a claim.
+- A shim-table clear asks, then verifies, before it removes (FIXTURES-RESIDUALS F1, CRITIC-SHIM-RESIDUALS
+  warn). `db_existence.sh`'s post-recovery path used to run `rm -f "$(bash pg-local.sh shim-dir)"/*`; because
+  `pg-local.sh`'s `fail()` prints `PG FAILED: …` to **stdout** and exits 1, `2>/dev/null` could not suppress it
+  and the failure message became the glob - nothing was cleared and nothing was said. `resolve_shim_var_dir`
+  (in `tools/fixtures/fixture_lib.sh`) now returns the table directory only if `shim-dir` exited 0 and answered
+  with one path that contains no whitespace, sits inside the declared table dir, and exists; otherwise it names
+  which condition fired (`shim-dir-refused`, `-empty`, `-multiline`, `-malformed`, `-outside-expected`,
+  `-not-a-directory`) and the fixture clears **nothing**. `clear_shim_table_segments` then removes the stale
+  segments and reports how many, keeping the `.meta` table header - it clears segments, not the shim's table.
 - One declaration for helpers. `FIXTURE_HELPERS` (in `tools/fixtures/fixture_lib.sh`) is the single place
   that names files under `fixtures/` that are sourced, never run; both the inventory stage and the fixture
   runner read it. A README or shared helper placed in `fixtures/` is legitimate once declared there, an

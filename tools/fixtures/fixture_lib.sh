@@ -245,7 +245,7 @@ fixture_shape_ok() {  # one arg: fixture path. Named failure for a fixture that 
 }
 
 scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and SCRATCH_PARENT (its parent).
-  local name="$1" stale links link links_found=0
+  local name="$1" stale links link links_found=0 listed left swept
   # Degenerate inputs are refused before anything is created or swept (TOOLS-GATE2 findings 2-3): an
   # empty or malformed name would make SCRATCH_PARENT the shared root itself, whose sweep wipes every
   # sibling; a root outside the declared namespace would put the sweep inside foreign content.
@@ -309,13 +309,28 @@ scratch_make() {  # one arg: fixture name. Exports TMP (this fixture's dir) and 
       links_found=1
     done <<< "$links"
   fi
+  # W-1 (CRITIC-TOOLS-GATE5 warn 1, gates 8/12): listing with find while removing with "$SCRATCH_PARENT"/*
+  # made two different sets. A glob cannot see a name that starts with a dot, so a .hidden leftover was
+  # counted as swept yet survived; the rollback's rmdir then failed on the non-empty parent (its "not
+  # empty" is silenced), and the surviving _scratch_boot* entry made the gate's no_scratch_leftovers stage
+  # red for every later run. One find now does the listing AND the removing, so listed == swept by
+  # construction, dotfiles included.
   stale="$(find "$SCRATCH_PARENT" -mindepth 1 -maxdepth 1 -print 2>/dev/null)"
   if [ -n "$stale" ]; then
-    if ! rm -rf -- "$SCRATCH_PARENT"/*; then
+    listed="$(printf '%s\n' "$stale" | grep -c . || true)"
+    if ! find "$SCRATCH_PARENT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; then
       echo "  FAIL could not sweep stale entries under $SCRATCH_PARENT - a failed sweep must fail the fixture, not merely be printed"
       return 1
     fi
-    echo "  swept $(printf '%s\n' "$stale" | grep -c .) stale entr(y|ies) under $SCRATCH_PARENT"
+    # W-2 (CRITIC-TOOLS-GATE5 warn 2): the number is what this sweep actually removed, measured from the
+    # parent afterwards, never a pre-removal listing that counts the links removed above as swept entries.
+    left="$(find "$SCRATCH_PARENT" -mindepth 1 -maxdepth 1 -print 2>/dev/null | grep -c . || true)"
+    swept=$((listed - left))
+    if [ "$left" -ne 0 ]; then
+      echo "  FAIL the sweep left $left entr(y|ies) under $SCRATCH_PARENT it had just claimed to remove - an uncleared parent means the refusal cannot roll back"
+      return 1
+    fi
+    echo "  swept $swept stale entr(y|ies) under $SCRATCH_PARENT (listed $listed, removed $swept, left $left)"
   fi
   if [ "$links_found" -eq 1 ]; then
     echo "  FAIL $name: a symlinked child of its scratch parent is a refused condition, so this fixture did not run"
@@ -341,3 +356,59 @@ scratch_remove() {  # remove this fixture's dir, then the parent it created, the
   rmdir "$SCRATCH_ROOT" 2>/dev/null
   return 0
 }
+
+# Shim table location (F1, CRITIC-SHIM-RESIDUALS). Since SHIM-RESIDUALS F-E the shim's runtime table lives in a
+# durable var directory that pg-local.sh reads out of shim_layout.h, so a fixture ASKS for it instead of assuming
+# it - but asking is not checking. pg-local.sh's fail() prints "PG FAILED: ..." to STDOUT and exits 1, so
+# `rm -f "$(bash pg-local.sh shim-dir)"/*` made that message the glob's stem: it cleared nothing, said
+# nothing, and looked like a cleared table. These helpers live in the shared library rather than inside the one
+# fixture that uses them so the guard itself is callable - and testable - without adding a fixture file.
+resolve_shim_var_dir() {  # two args: pg-local.sh path, the directory its answer must be inside.
+  local pgl="$1" want="$2" out rc lines
+  out="$(bash "$pgl" shim-dir 2>/dev/null)"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "  NOTE shim-dir-refused: $pgl exited $rc without naming the shim table dir - the stale-segment sweep is SKIPPED and nothing was cleared"
+    return 1
+  fi
+  if [ -z "$out" ]; then
+    echo "  NOTE shim-dir-empty: $pgl named no directory - the stale-segment sweep is SKIPPED and nothing was cleared"
+    return 1
+  fi
+  lines="$(printf '%s\n' "$out" | grep -c . || true)"
+  if [ "$lines" -ne 1 ]; then
+    echo "  NOTE shim-dir-multiline: $pgl answered with $lines lines, not one path - the stale-segment sweep is SKIPPED and nothing was cleared"
+    return 1
+  fi
+  case "$out" in
+    *[[:space:]]*)
+      echo "  NOTE shim-dir-malformed: $pgl answered '$out' - a string with whitespace inside it is a message, not a path, and is never handed to a removal - the sweep is SKIPPED and nothing was cleared"
+      return 1 ;;
+    "$want"|"$want"/*) : ;;
+    *)
+      echo "  NOTE shim-dir-outside-expected: $pgl answered '$out', which is not inside the expected shim table dir $want - the sweep is SKIPPED and nothing was cleared"
+      return 1 ;;
+  esac
+  if [ ! -d "$out" ]; then
+    echo "  NOTE shim-dir-not-a-directory: $out is not an existing directory - the sweep is SKIPPED and nothing was cleared"
+    return 1
+  fi
+  printf '%s\n' "$out"
+  return 0
+}
+
+clear_shim_table_segments() {  # one arg: a directory already proved to be the shim's runtime table dir.
+  local dir="$1" listed count
+  listed="$(find "$dir" -mindepth 1 -maxdepth 1 ! -name '.meta' -print 2>/dev/null)"
+  if [ -z "$listed" ]; then
+    echo "  shim table $dir held no stale segment to clear"
+    return 0
+  fi
+  if ! find "$dir" -mindepth 1 -maxdepth 1 ! -name '.meta' -exec rm -f -- {} +; then
+    echo "  FAIL could not clear stale shim segments under $dir"
+    return 1
+  fi
+  count="$(printf '%s\n' "$listed" | grep -c . || true)"
+  echo "  cleared $count stale shim-table entr(y|ies) under $dir (the .meta table header is kept: this clears segments, not the shim's own table)"
+  return 0
+}
+

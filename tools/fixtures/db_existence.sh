@@ -9,6 +9,11 @@ source "$TOOLS/fixtures/fixture_lib.sh"
 BOOT="$TOOLS/bootstrap-tdd.sh"
 PGL="$TOOLS/pg-local.sh"
 ADMIN_ROLE="${BOOTSTRAP_PG_ADMIN_ROLE:-pgtest}"
+# The shim's runtime table directory, exactly as pg-local.sh declares it ($ROOT/var, and shim_layout.h's SHIM_DIR
+# is checked against that same value). It appears here only as the ALLOWLIST the resolver checks an answer
+# against - the path actually used always comes from `pg-local.sh shim-dir`, never from this line.
+# BOOT_TDD_SHIM_TABLE_DIR overrides it so the guard is testable against a scratch stand-in.
+SHIM_TABLE_DIR="${BOOT_TDD_SHIM_TABLE_DIR:-/workspace/.tools/sysvshm/var}"
 REPO_NAME="dbgate_fix3"
 DB="${REPO_NAME}_test"
 ROLE="$REPO_NAME"
@@ -68,6 +73,16 @@ read_scratch_endpoint() {  # host and port come from pg-local.sh, never hard-cod
   return 0
 }
 
+clear_stale_shim_table() {  # no args. Ask pg-local.sh where the shim table is, verify the answer, clear only a verified directory.
+  local dir rc
+  dir="$(resolve_shim_var_dir "$PGL" "$SHIM_TABLE_DIR")"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$dir"   # the resolver's named refusal is printed, never dropped into the assignment
+    return 1
+  fi
+  clear_shim_table_segments "$dir"
+}
+
 start_cluster() {  # bring the scratch cluster up inside this invocation and wait for it
   bash "$PGL" ensure > "$TMP/pg-ensure.log" 2>&1
   local i
@@ -77,10 +92,17 @@ start_cluster() {  # bring the scratch cluster up inside this invocation and wai
   # postmaster as a child of this invocation, which lives exactly as long as the fixture does.
   pkill -9 -f "postgres -D /workspace/.local/pgdata" > /dev/null 2>&1
   sleep 2
-  # Clear the shim's stale segments — but ASK where they are. They used to be hard-coded as /tmp/sysvshm; since
-  # SHIM-RESIDUALS F-E the table is durable, so a wipe of the old path would clear nothing and leave the fixture
-  # fighting a table it never touched. `shim-dir` reads the path from shim_layout.h via pg-local.sh (one source).
-  rm -f "$(bash "$PGL" shim-dir 2>/dev/null)"/* > /dev/null 2>&1
+  # Clear the shim's stale segments - but ASK where they are, and CHECK the answer. They used to be hard-coded as
+  # /tmp/sysvshm; since SHIM-RESIDUALS F-E the table is durable, so wiping the old path would clear nothing and
+  # leave the fixture fighting a table it never touched. F1 (CRITIC-SHIM-RESIDUALS) closed the other half of that
+  # hole: pg-local.sh's fail() prints "PG FAILED: ..." on STDOUT and exits 1, so the previous
+  # `rm -f "$(bash "$PGL" shim-dir 2>/dev/null)"/*` turned that message into the glob - 2>/dev/null could not
+  # suppress it, nothing was cleared, and nothing was said. The resolver now rejects any answer that is not a
+  # single path inside the declared table dir, printing which shim-dir-* condition fired, and this fixture then
+  # clears nothing at all.
+  if ! clear_stale_shim_table; then
+    echo "  NOTE proceeding to the held-postmaster start with the shim table left as found"
+  fi
   bash "$PGL" run > "$TMP/pg-run.log" 2>&1 &
   STOP_CLUSTER=1
   for i in $(seq 1 45); do pg_ready && return 0; sleep 1; done

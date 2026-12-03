@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Fixture - scratch symlink containment (TOOLS-GATE5, closing CRITIC-TOOLS-GATE3 finding 2): fixture scratch
-# is never created through, or swept through, a symlink. Three planted cases, every artifact inside this
+# is never created through, or swept through, a symlink. Five planted cases, every artifact inside this
 # fixture's own scratch tree or a namespace entry this fixture removes on exit:
 #   1. a symlink standing in for the fixture's scratch child  -> scratch_make refuses before it creates
 #   2. a symlink standing in for the scratch ROOT             -> a subshell run refuses before it creates
 #   3. a symlink hiding among a parent's stale entries        -> the sweep names it, removes the link only,
 #      sweeps the genuine leftovers so nothing is left behind, and the fixture fails instead of running
+#   4. dotfile leftovers alongside such a link (W-1)          -> the sweep removes the dotfiles too, so the
+#      rollback's rmdir succeeds and the leftover stage has nothing to name
+#   5. a parent holding only a dotfile leftover, no link (W-1) -> the ordinary sweep clears it and proceeds
 # Nothing here needs Postgres or the network; the assertions are about what the filesystem ends up holding.
 set -uo pipefail
 TOOLS="$(cd "$(dirname "$0")/.." && pwd)"
@@ -94,12 +97,76 @@ else
   echo "  ok   case 3 left no scratch parent behind (rollback rmdirs what it created)"
 fi
 
-# No probe artifact may survive into the root the leftover stage scans.
+# Case 4 (FIXTURES-RESIDUALS W-1): the refusal's own "the rest of the sweep runs so nothing is left behind"
+# claim, tested against a DOTFILE leftover. The sweep used to list with `find` and remove with
+# "$SCRATCH_PARENT"/*, and a glob cannot see a name that starts with a dot: .hidden_stale was counted as swept
+# yet survived, the rollback's rmdir failed on the non-empty parent (silently), and the surviving entry is
+# exactly what tools/check.sh's no_scratch_leftovers stage names as debris. Four planted entries, one of them a
+# link: the link is removed by name, the sweep must take the dotfile dir, the dotfile file and the plain dir,
+# and the parent must end up empty enough for rmdir.
+TARGET4="$TMP/escape_dotfile"
+mkdir -p "$TARGET4"
+printf 'must survive\n' > "$TARGET4/important.txt"
+PARENT4="$SCRATCH_ROOT/dotfile_stale_sweep"
+mkdir -p "$PARENT4/.hidden_stale/inner" "$PARENT4/genuine_dir"
+printf 'stale\n' > "$PARENT4/.hidden_stale/inner/deep.txt"
+printf 'stale\n' > "$PARENT4/.hidden_marker"
+ln -s "$TARGET4" "$PARENT4/redirect"
+out4="$TMP/c4.out"
+scratch_make dotfile_stale_sweep > "$out4" 2>&1; rc4=$?
+expect_rc "case 4 (dotfile leftovers plus a link) refuses" 1 "$rc4"
+expect_line "case 4 names the symlinked stale child and its target" "REFUSED: $PARENT4/redirect is a symlink to $TARGET4" "$out4"
+expect_line "case 4 swept every entry it listed, dotfiles included" "swept 3 stale entr(y|ies) under $PARENT4 (listed 3, removed 3, left 0)" "$out4"
+reject_line "case 4 did not report an uncleared parent it had claimed to sweep" "FAIL the sweep left" "$out4"
+expect_present "case 4 left the link target's file untouched" "$TARGET4/important.txt"
+if [ -e "$PARENT4/.hidden_stale" ] || [ -e "$PARENT4/.hidden_marker" ] || [ -e "$PARENT4/genuine_dir" ]; then
+  echo "  FAIL case 4 left a stale entry (dotfile or plain dir) inside $PARENT4 - a glob sweep survived its own listing"; FAILS=$((FAILS + 1))
+else
+  echo "  ok   case 4 swept the dotfile dir, the dotfile and the plain dir"
+fi
+if [ -e "$PARENT4" ]; then
+  echo "  FAIL case 4 left the refused scratch parent behind: $PARENT4 (rmdir cannot remove a non-empty parent, and this entry would fail the leftover stage)"; FAILS=$((FAILS + 1))
+else
+  echo "  ok   case 4 rollback rmdir succeeded because the sweep left the parent empty"
+fi
+
+# Case 5 (FIXTURES-RESIDUALS W-1, ordinary path): a parent holding only a dotfile leftover, no link anywhere.
+# In a subshell so this fixture's own TMP stays its own. The sweep must clear the dotfile and scratch_make must
+# then succeed, which is the case the old glob silently failed.
+cat > "$TMP/probe_dotfile.sh" <<PROBE
+#!/usr/bin/env bash
+set -uo pipefail
+source "$TOOLS/fixtures/fixture_lib.sh"
+mkdir -p "$SCRATCH_ROOT/dotfile_normal_probe/.hidden_stale"
+printf 'stale\n' > "$SCRATCH_ROOT/dotfile_normal_probe/.hidden_stale/deep.txt"
+scratch_make dotfile_normal_probe
+rc=\$?
+scratch_remove
+exit "\$rc"
+PROBE
+out5="$TMP/c5.out"
+bash "$TMP/probe_dotfile.sh" > "$out5" 2>&1; rc5=$?
+expect_rc "case 5 (dotfile-only leftover, no link) sweeps it and proceeds" 0 "$rc5"
+expect_line "case 5 swept the dotfile and said so" "swept 1 stale entr(y|ies) under $SCRATCH_ROOT/dotfile_normal_probe (listed 1, removed 1, left 0)" "$out5"
+if [ -e "$SCRATCH_ROOT/dotfile_normal_probe" ]; then
+  echo "  FAIL case 5 left its scratch parent behind: $SCRATCH_ROOT/dotfile_normal_probe"; FAILS=$((FAILS + 1))
+else
+  echo "  ok   case 5 scratch parent removed after a dotfile sweep"
+fi
+
+# No probe artifact - dotfile, directory or link - may survive into the root the leftover stage scans.
 leftover="$(find "$SCRATCH_ROOT" -mindepth 1 -maxdepth 1 -not -name "$(basename "$MY_PARENT")" -print 2>/dev/null)"
 if [ -z "$leftover" ]; then
   echo "  ok   no probe artifact left in $SCRATCH_ROOT"
 else
   echo "  FAIL probe artifacts left in $SCRATCH_ROOT: $leftover"; FAILS=$((FAILS + 1))
 fi
+hidden="$(find "$SCRATCH_ROOT" -name '.hidden*' -print 2>/dev/null)"
+if [ -z "$hidden" ]; then
+  echo "  ok   no dotfile probe artifact left anywhere under $SCRATCH_ROOT"
+else
+  echo "  FAIL dotfile artifacts left under $SCRATCH_ROOT: $hidden"; FAILS=$((FAILS + 1))
+fi
+
 
 fixture_report "scratch_symlink_guard"
