@@ -37,7 +37,11 @@
 # Port 5432 belongs to the phone's Termux Postgres; test suites use 5433.
 
 set -uo pipefail
-ROOT=/workspace/.tools/sysvshm
+ROOT=/workspace/.tools/sysvshm        # sources, binaries and sha256 sidecars, materialised from this script
+SHIM_VAR_DIR="$ROOT/var"              # F-E (CRITIC-SHIM-F1-REPAIR): the shim's RUNTIME table (.meta, seg.<id>,
+                                      # sem.<id>) is durable too - /tmp is wiped between sessions while $PGDATA is
+                                      # not. The C side names the same directory in shim_layout.h; shim_dir_declared
+                                      # fails loudly if the two ever disagree.
 PGDATA=/workspace/.local/pgdata
 PGBIN=/usr/lib/postgresql/18/bin
 PGPORT=5433
@@ -179,6 +183,96 @@ content_hash() {  # one arg: a file path. Its sha256 (coreutils), or nothing whe
   sha256sum "$1" 2>/dev/null | awk '{print $1}'
 }
 
+# install_staged (SHIM-RESIDUALS F-D): F-F's content-stamping rule, factored out. THREE embedded sources now go
+# through it (shim_layout.h, shim.c, pg-shm-reap.c), and a third copy of the same ten-line block is exactly the
+# duplication gate 5 refuses - the rule itself must have one body. Two args: the staged temp file holding the
+# embedded text, and the durable copy. Returns 0 when the durable copy had to be reinstalled from the staged text
+# (so everything compiled from it must be recompiled), 1 when staged text, durable copy and sha256 sidecar already
+# agree (nothing written, nothing compiled). The staged file is always consumed; a write problem is a named fail().
+install_staged() {  # args: <staged embedded text> <durable source path>
+  local staged="$1" src="$2" stamp="$2.sha256" want got
+  [ -s "$staged" ] || { rm -f "$staged"; fail "the embedded source staged at $staged is empty"; }
+  want="$(content_hash "$staged")"
+  [ -n "$want" ] || { rm -f "$staged"; fail "cannot hash the embedded source staged at $staged"; }
+  got="$(content_hash "$src")"
+  if [ "$got" = "$want" ] && [ "$(head -n 1 "$stamp" 2>/dev/null)" = "$want" ]; then
+    rm -f "$staged"          # staged text, durable copy and sidecar all match: no write, no compile downstream
+    return 1
+  fi
+  mv "$staged" "$src" || fail "cannot install the embedded source as $src"
+  printf '%s\n' "$want" > "$stamp" || fail "cannot write the content stamp $stamp"
+  return 0
+}
+
+# shim_dir_declared (F-D): the layout header is the single source of truth for WHERE the runtime table lives, yet
+# bash still needs the directory in hand to create it and to name it in messages. Two definitions in two languages
+# are unavoidable; this makes their agreement a CHECKED fact instead of a hope. One arg: the materialised header.
+# A header whose SHIM_DIR is not $SHIM_VAR_DIR is a named failure, never a silent second location.
+shim_dir_declared() {  # args: <materialised shim_layout.h>
+  local declared
+  declared="$(sed -n 's/^#define SHIM_DIR "\([^"]*\)".*$/\1/p' "$1" 2>/dev/null | head -n 1)"
+  if [ "$declared" != "$SHIM_VAR_DIR" ]; then
+    fail "layout header $1 declares SHIM_DIR '$declared' but this script's runtime table dir is $SHIM_VAR_DIR - fix the header and the script together, never one alone"
+  fi
+}
+
+# shim_layout_ready (F-D): the ONE embedded copy of the layout header. Staged, hashed, compared with the durable
+# copy and its sidecar, installed only on disagreement - the same rule install_staged applies to shim.c and
+# pg-shm-reap.c - and then checked against this script's own runtime dir. Both build functions call it BEFORE
+# compiling anything, because both C sources include the header: whichever build runs first installs it and forces
+# its own recompile, the other finds it already agreeing. Assumes $ROOT exists (both callers create it). Returns 0
+# when the header had to be reinstalled, 1 when it already agreed - the same convention as install_staged.
+shim_layout_ready() {
+  local layout="$ROOT/shim_layout.h" tmp rc
+  tmp="$(mktemp "$ROOT/.shim_layout.h.XXXXXX")" || fail "cannot stage the embedded layout header in $ROOT"
+  cat > "$tmp" <<'PG_SHIM_LAYOUT_H_EOF'
+/*
+ * shim_layout.h - THE layout and the location of the SysV shim's runtime table (SHIM-RESIDUALS F-D).
+ *
+ * One file, one truth. shim.c (the LD_PRELOAD shim) and pg-shm-reap.c (the crash-recovery helper) both include
+ * this header and are compiled with -I$ROOT, so the table they share can no longer be described two different
+ * ways. Before this unit each source carried its own SHIM_DIR / META_PATH / MAXIPC / META_SIZE and its own copy
+ * of struct entry and struct meta, and keeping the two in step was a manual act - the exact shape of accident
+ * that turns one shared table into two incompatible ones. Any layout or location change lands here and only
+ * here, and it rebuilds both binaries.
+ *
+ * struct entry / struct meta are the ON-DISK shape of $SHIM_DIR/.meta: field order and widths ARE the file
+ * format, so changing them changes a live cluster's table, not merely the code that reads it. pg-shm-reap
+ * validates what it finds (table_layout_ok) rather than trusting it.
+ */
+#ifndef SHIM_LAYOUT_H
+#define SHIM_LAYOUT_H
+
+/* Where the runtime table lives. DURABLE (F-E, CRITIC-SHIM-F1-REPAIR): /tmp is wiped between sessions while
+ * $PGDATA survives in /workspace, and a table that vanishes under a live data dir is a cluster whose segments are
+ * gone - the recovery only looked clean because the next start re-created everything. The table now sits in a
+ * var/ directory under the tools dir that already holds shim.c, shim.so, pg-shm-reap.c and pg-shm-reap. */
+#define SHIM_DIR "/workspace/.tools/sysvshm/var"
+#define META_PATH SHIM_DIR "/.meta"
+
+/* Slots per table (shm and sem each) and the size of the single .meta file that holds both. */
+#define MAXIPC 64
+#define META_SIZE 4096
+
+/* One SysV object as the shim records it: the key the client asked for, the id this shim issues (unique per
+ * table since SHIM-F1), the backing size in bytes (for a semaphore set, nsems * 4), the attachment count, and
+ * whether the slot is in use. A segment file is named seg.<id> and a semaphore set sem.<id>, both in SHIM_DIR.
+ * Lookup by client key happens only at get-time; shmat/shmdt/shmctl/semctl name objects by ID. */
+struct entry { int key; int id; unsigned size; short natt; short used; };
+struct meta {
+    int next_shm_id;   /* high-water bookkeeping only - never the allocation source (SHIM-F1) */
+    int next_sem_id;
+    struct entry shm[MAXIPC];
+    struct entry sem[MAXIPC];
+};
+
+#endif /* SHIM_LAYOUT_H */
+PG_SHIM_LAYOUT_H_EOF
+  install_staged "$tmp" "$layout"; rc=$?   # 0 = the header was reinstalled, 1 = it already agreed
+  shim_dir_declared "$layout"
+  return "$rc"
+}
+
 # build_shim (SHIM-F1 / CRITIC-PG-LOCAL-RECOVER2 finding 2): the CANONICAL SysV shim source is the heredoc below -
 # it is the only copy of the shim in the repo, and the durable $ROOT/shim.c is materialised FROM it. Before this
 # unit the shim lived only as a durable file outside the repo, so a wiped /workspace/.tools tree silently restored
@@ -190,15 +284,20 @@ content_hash() {  # one arg: a file path. Its sha256 (coreutils), or nothing whe
 # hand-edited, sidecar or binary missing, the whole .tools tree wiped) -> the durable copy is replaced by the
 # embedded text, the stamp rewritten, the binary recompiled. A timestamp cannot tell an edited source from an
 # untouched one; a content hash can. sha256sum is coreutils (already present), gcc remains the only compiler.
+# LAYOUT (SHIM-RESIDUALS F-D): shim.c no longer carries its own copy of the table's layout or location - it
+# includes $ROOT/shim_layout.h, materialised by shim_layout_ready() before this heredoc is compiled, and compiled
+# with -I"$ROOT". A header that had to be reinstalled forces shim.so to be recompiled with it (rebuild=1).
 build_shim() {
-  local src="$ROOT/shim.c" bin="$ROOT/shim.so" stamp="$ROOT/shim.c.sha256" tmp want got
+  local src="$ROOT/shim.c" bin="$ROOT/shim.so" tmp rebuild=0
   mkdir -p "$ROOT" || fail "cannot create $ROOT (the shim source and shim.so live there)"
+  mkdir -p "$SHIM_VAR_DIR" || fail "cannot create $SHIM_VAR_DIR (the shim's runtime table lives there, F-E)"
+  if shim_layout_ready; then rebuild=1; fi   # the header was reinstalled: shim.so must be rebuilt from it
   tmp="$(mktemp "$ROOT/.shim.c.XXXXXX")" || fail "cannot stage the embedded shim source in $ROOT"
   cat > "$tmp" <<'PG_SHIM_C_EOF'
 /*
  * SysV IPC shim for proot/Android containers where shmget/semget return ENOSYS.
- * File-backed segments under /tmp/sysvshm with a process-shared meta region so
- * state survives across fork/exec (verified pattern from the 2026-11-25 W5B run).
+ * File-backed segments under SHIM_DIR - the durable directory named once in shim_layout.h (F-D/F-E) - with a
+ * process-shared meta region so state survives across fork/exec (verified pattern from the 2026-11-25 W5B run).
  * Loaded only via LD_PRELOAD into the disposable test cluster; not project code.
  *
  * THE CANONICAL COPY OF THIS SOURCE IS THE HEREDOC IN tools/pg-local.sh build_shim(): the durable
@@ -253,18 +352,10 @@ union semun {
     struct seminfo *__buf;
 };
 
-#define SHIM_DIR "/tmp/sysvshm"
-#define META_PATH "/tmp/sysvshm/.meta"
-#define MAXIPC 64
-#define META_SIZE 4096
-
-struct entry { int key; int id; unsigned size; short natt; short used; };
-struct meta {
-    int next_shm_id;
-    int next_sem_id;
-    struct entry shm[MAXIPC];
-    struct entry sem[MAXIPC];
-};
+/* Layout and location of the table: shim_layout.h, materialised by pg-local.sh from its own heredoc (F-D).
+ * Nothing about the table - directory, file names, slot count, entry shape - is defined in this file any more,
+ * so the shim and pg-shm-reap cannot disagree about what they are both looking at. Compiled with -I"$ROOT". */
+#include "shim_layout.h"
 
 static struct meta *M = NULL;
 static int meta_fd = -1;
@@ -351,9 +442,18 @@ int shmget(key_t key, size_t size, int perms) {
     if (!m) { errno = ENOSYS; return -1; }
     meta_lock();
     int found = -1;
-    for (int i = 0; i < MAXIPC; i++) {
-        struct entry *e = &m->shm[i];
-        if (e->used && e->key == (int)key) { found = e->id; break; }
+    /* F-G (CRITIC-SHIM-F1-REPAIR): IPC_PRIVATE means "a NEW segment, always" - the SysV contract. Key 0 is a
+       legal stored key, so matching used entries by key aliased EVERY private request onto the first key-0 entry:
+       measured before the fix, shmget(IPC_PRIVATE,1024) then shmget(IPC_PRIVATE,2048) both returned id 1, and the
+       2048-byte request was served the first call's 1024-byte block. Private requests skip the key match and take
+       a fresh slot with a fresh unique id (alloc_free_id). shmat/shmdt/shmctl resolve objects by ID and never by
+       key, so they are unaffected - which is exactly why the aliasing was invisible to Postgres, the only client
+       that ever supplies a real key. */
+    if (key != IPC_PRIVATE) {
+        for (int i = 0; i < MAXIPC; i++) {
+            struct entry *e = &m->shm[i];
+            if (e->used && e->key == (int)key) { found = e->id; break; }
+        }
     }
     if (found < 0) {
         int slot = -1;
@@ -486,9 +586,11 @@ int semget(key_t key, int nsems, int perms) {
     if (!m) { errno = ENOSYS; return -1; }
     meta_lock();
     int found = -1;
-    for (int i = 0; i < MAXIPC; i++) {
-        struct entry *e = &m->sem[i];
-        if (e->used && e->key == (int)key) { found = e->id; break; }
+    if (key != IPC_PRIVATE) {   /* F-G, same rule as shmget: a private request never matches a used key-0 entry */
+        for (int i = 0; i < MAXIPC; i++) {
+            struct entry *e = &m->sem[i];
+            if (e->used && e->key == (int)key) { found = e->id; break; }
+        }
     }
     if (found < 0) {
         int slot = -1;
@@ -605,34 +707,34 @@ int semctl(int semid, int semnum, int cmd, ...) {
     errno = EINVAL; return -1;
 }
 PG_SHIM_C_EOF
-  [ -s "$tmp" ] || { rm -f "$tmp"; fail "the embedded shim source staged at $tmp is empty"; }
-  want="$(content_hash "$tmp")"
-  [ -n "$want" ] || { rm -f "$tmp"; fail "cannot hash the embedded shim source staged at $tmp"; }
-  got="$(content_hash "$src")"
-  if [ -f "$bin" ] && [ "$got" = "$want" ] && [ "$(head -n 1 "$stamp" 2>/dev/null)" = "$want" ]; then
-    rm -f "$tmp"          # durable copy, stamp and binary all match the embedded text: no write, no compile
-    return 0
+  if install_staged "$tmp" "$src"; then rebuild=1; fi
+  if [ "$rebuild" -eq 1 ] || [ ! -f "$bin" ]; then
+    # Dependency order: the layout header is already installed and checked above, so this compile sees the layout
+    # it includes. -I"$ROOT" says so explicitly instead of relying on shim.c happening to live next to the header.
+    gcc -shared -fPIC -O2 -I"$ROOT" -o "$bin" "$src" \
+      || fail "cannot compile $bin from $src (gcc is already required for the SysV shim)"
   fi
-  mv "$tmp" "$src" || fail "cannot install the embedded shim source as $src"
-  printf '%s\n' "$want" > "$stamp" || fail "cannot write the content stamp $stamp"
-  gcc -shared -fPIC -O2 -o "$bin" "$src" \
-    || fail "cannot compile $bin from $src (gcc is already required for the SysV shim)"
 }
 
 # build_reap_helper (PG-LOCAL-RECOVER): compile the tiny shmctl(IPC_RMID) helper that replaces `ipcrm`, which
 # cannot work here - the kernel shmget/semget/shmctl syscalls return ENOSYS under proot, and ipcrm's ONLY job
-# is shmctl. The scratch postmaster's SysV block lives in the shim's file-backed table (/tmp/sysvshm/.meta +
+# is shmctl. The scratch postmaster's SysV block lives in the shim's file-backed table ($SHIM_VAR_DIR/.meta +
 # seg.<id>), so freeing an orphan goes through the shim: shmctl(IPC_RMID) under LD_PRELOAD. The shim exposes no
-# key lookup (shmget creates, shmctl/shmat need an id), so the helper mirrors the harness shim's own meta layout
-# - same struct, same directory, read under the same flock - to find $PGDATA's key and its entry. The heredoc
-# below is the SINGLE source of truth for this helper, and it is stamped the same way build_shim stamps the shim
+# key lookup (shmget creates, shmctl/shmat need an id), so the helper reads the harness shim's own meta layout -
+# same struct, same directory, read under the same flock - to find $PGDATA's key and its entry. Since SHIM-RESIDUALS
+# F-D that layout is NOT mirrored here either: the helper includes $ROOT/shim_layout.h, materialised by
+# shim_layout_ready() before this heredoc is compiled (dependency order), and compiled with -I"$ROOT".
+# This heredoc is the SINGLE source of truth for the helper itself, and it is stamped the same way build_shim
+# stamps the shim
 # (F-F, CRITIC-SHIM-F1-RECLAIM warn 6): stage the heredoc, hash it, compare with the durable copy's hash and with
 # $ROOT/pg-shm-reap.c.sha256; agreement plus an existing binary means nothing is written and nothing is compiled,
 # any disagreement re-installs the durable copy from the embedded text and recompiles. Content, not mtime. gcc is
 # already required for shim.so - no new dependency.
 build_reap_helper() {
-  local src="$ROOT/pg-shm-reap.c" bin="$ROOT/pg-shm-reap" stamp="$ROOT/pg-shm-reap.c.sha256" tmp want got
+  local src="$ROOT/pg-shm-reap.c" bin="$ROOT/pg-shm-reap" tmp rebuild=0
   mkdir -p "$ROOT" || fail "cannot create $ROOT (the reaper source and binary live there)"
+  mkdir -p "$SHIM_VAR_DIR" || fail "cannot create $SHIM_VAR_DIR (the shim's runtime table lives there, F-E)"
+  if shim_layout_ready; then rebuild=1; fi   # the header was reinstalled: pg-shm-reap must be rebuilt from it
   tmp="$(mktemp "$ROOT/.pg-shm-reap.c.XXXXXX")" || fail "cannot stage the embedded reaper source in $ROOT"
   cat > "$tmp" <<'PG_SHM_REAP_EOF'
 /*
@@ -641,20 +743,23 @@ build_reap_helper() {
  * Why this helper exists: under proot the kernel SysV IPC syscalls return ENOSYS (errno 38), which is exactly
  * why `ipcrm` is unimplemented here - ipcrm's only job is shmctl(IPC_RMID). The scratch postmaster runs with
  * LD_PRELOAD=$ROOT/shim.so, so its shared-memory block lives in the shim's file-backed table
- * (/tmp/sysvshm/.meta + /tmp/sysvshm/seg.<id>). A postmaster killed by SIGKILL leaves that block behind:
+ * (SHIM_DIR/.meta + SHIM_DIR/seg.<id>, i.e. /workspace/.tools/sysvshm/var - durable since F-E; the header says
+ * where, this comment only names it). A postmaster killed by SIGKILL leaves that block behind:
  * shmget(PGDATA's key) then returns the STALE segment (EEXIST semantics, still holding the dead postmaster's
  * state) and shmat maps MAP_FIXED_NOREPLACE at the old address - the "is still in use" startup failure.
  * Freeing it must therefore go through the shim: shmctl(IPC_RMID) under LD_PRELOAD.
  *
- * The shim exposes no key lookup (shmget creates, shmctl/shmat need an id), so this helper mirrors the harness
- * shim's own meta layout - the SAME struct, in the SAME directory, read under the SAME flock the shim uses -
- * to find the entry whose key belongs to $PGDATA and to read its attach count.
+ * The shim exposes no key lookup (shmget creates, shmctl/shmat need an id), so this helper reads the harness
+ * shim's meta layout - the SAME struct, in the SAME directory, under the SAME flock the shim uses - to find the
+ * entry whose key belongs to $PGDATA and to read its attach count. Since F-D "the same struct" is not a promise
+ * kept by hand: both programs include shim_layout.h.
  *
  * Safety rules, in this order (any of them stops the removal):
  *   - only a key named on the command line may be touched; every other entry is left alone;
  *   - ORPHANHOOD MUST BE PROVEN, and `natt` is never the proof (CRITIC-PG-LOCAL-RECOVER finding 1, blocker). The
- *     shim's attach counter is never decremented when an attaching process dies (it has no exit hook) AND shmdt()
- *     decrements the counter of an ARBITRARY entry (shim.c:126-131 takes the first entry with natt > 0), so a
+ *     shim's attach counter is never decremented when an attaching process dies (it has no exit hook), and before
+ *     SHIM-F1 shmdt() also decremented the counter of an ARBITRARY entry (the first entry with natt > 0); SHIM-F1
+ *     made shmdt attribute its own mapping, but the no-exit-hook drift is untouched, so a
  *     LIVE cluster's counters drift: this cluster's own live pidfile records key 3123211 while that entry sits
  *     at natt=0. Removal therefore depends on the live-owner witness alone, for every candidate, whether natt
  *     reads 0, 3 or 30:
@@ -698,27 +803,19 @@ build_reap_helper() {
 #include <sys/mman.h>
 #include <sys/shm.h>
 
-#define SHIM_DIR "/tmp/sysvshm"
-#define META_PATH "/tmp/sysvshm/.meta"
-#define MAXIPC 64
-#define META_SIZE 4096
-
-/* Mirror of the entry/meta layout of the shim whose canonical source is the build_shim() heredoc above (it is
- * materialised to /workspace/.tools/sysvshm/shim.c). CRITIC-PG-LOCAL-RECOVER finding 6 is right that this
- * duplication is the weak point, so the mirror is validated at run time instead of trusted: table_layout_ok()
- * checks what a valid table must satisfy - a positive id counter, and every used entry carrying a positive id and
- * a non-zero size. An id counter ABOVE MAXIPC is still deliberately NOT treated as a foreign layout: a table
- * built by the pre-SHIM-F1 shim legitimately passed MAXIPC (measured on this host: next_shm_id=66 with 21
- * entries in 64 slots) and can keep such ids until they are reaped. What SHIM-F1 changed is that the counter is
- * no longer the allocation source and is never reset while entries are used, so ids issued from now on are unique
- * per table - which is what the ambiguity guards below rely on. */
-struct entry { int key; int id; unsigned size; short natt; short used; };
-struct meta {
-    int next_shm_id;
-    int next_sem_id;
-    struct entry shm[MAXIPC];
-    struct entry sem[MAXIPC];
-};
+/* Layout and location come from shim_layout.h - the header pg-local.sh materialises from its own heredoc and
+ * compiles both this helper and shim.c against (-I"$ROOT"). Before SHIM-RESIDUALS F-D this file carried its own
+ * copy of SHIM_DIR / META_PATH / MAXIPC / META_SIZE and its own struct entry / struct meta, which is exactly the
+ * hand-mirroring CRITIC-PG-LOCAL-RECOVER finding 6 called the weak point; the header removes the second copy
+ * instead of policing it. What stays is the run-time validation of the TABLE, which is a different question - the
+ * layout is now certainly this shim's, but the bytes on disk may be old, half-written or somebody else's:
+ * table_layout_ok() checks what a valid table must satisfy - a positive id counter, and every used entry carrying
+ * a positive id and a non-zero size. An id counter ABOVE MAXIPC is still deliberately NOT treated as a foreign
+ * layout: a table built by the pre-SHIM-F1 shim legitimately passed MAXIPC (measured on this host: next_shm_id=66
+ * with 21 entries in 64 slots) and can keep such ids until they are reaped. What SHIM-F1 changed is that the
+ * counter is no longer the allocation source and is never reset while entries are used, so ids issued from now on
+ * are unique per table - which is what the ambiguity guards below rely on. */
+#include "shim_layout.h"
 
 static long parse_long(const char *s) {
     char *end = NULL;
@@ -728,6 +825,17 @@ static long parse_long(const char *s) {
         exit(1);
     }
     return v;
+}
+
+/* The preload path for the manual step (F-D): build_reap_helper compiles shim.so and pg-shm-reap into the same
+ * directory, so this binary's own argv[0] already says where - derived, never a second hard-coded copy of the
+ * tools directory, which is the kind of duplication shim_layout.h exists to remove. Returns a static buffer. */
+static const char *preload_hint(const char *argv0) {
+    static char buf[512];
+    const char *slash = strrchr(argv0, '/');
+    if (!slash || slash - argv0 > 400) return "shim.so (the directory pg-shm-reap was built in)";
+    snprintf(buf, sizeof buf, "%.*s/shim.so", (int)(slash - argv0), argv0);
+    return buf;
 }
 
 static int table_layout_ok(const struct meta *m) {  /* 0 when the table cannot be this shim's */
@@ -1237,11 +1345,11 @@ int main(int argc, char **argv) {
         printf("RMIDFAIL key=%ld id=%d natt=%d size=%u errno=%d (%s)\n",
                want_key, id, natt, size, errno, strerror(errno));
         if (want_id >= 0)
-            fprintf(stderr, "PG-SHM-REAP MANUAL STEP: LD_PRELOAD=%s/shim.so %s %ld %s %ld\n",
-                    SHIM_DIR, argv[0], want_key, pgdata, want_id);
+            fprintf(stderr, "PG-SHM-REAP MANUAL STEP: LD_PRELOAD=%s %s %ld %s %ld\n",
+                    preload_hint(argv[0]), argv[0], want_key, pgdata, want_id);
         else
-            fprintf(stderr, "PG-SHM-REAP MANUAL STEP: LD_PRELOAD=%s/shim.so %s %ld %s\n",
-                    SHIM_DIR, argv[0], want_key, pgdata);
+            fprintf(stderr, "PG-SHM-REAP MANUAL STEP: LD_PRELOAD=%s %s %ld %s\n",
+                    preload_hint(argv[0]), argv[0], want_key, pgdata);
         close(fd);
         return 1;
     }
@@ -1253,18 +1361,13 @@ int main(int argc, char **argv) {
 }
 
 PG_SHM_REAP_EOF
-  [ -s "$tmp" ] || { rm -f "$tmp"; fail "the embedded reaper source staged at $tmp is empty"; }
-  want="$(content_hash "$tmp")"
-  [ -n "$want" ] || { rm -f "$tmp"; fail "cannot hash the embedded reaper source staged at $tmp"; }
-  got="$(content_hash "$src")"
-  if [ -f "$bin" ] && [ "$got" = "$want" ] && [ "$(head -n 1 "$stamp" 2>/dev/null)" = "$want" ]; then
-    rm -f "$tmp"          # durable copy, stamp and binary all match the embedded text: no write, no compile
-    return 0
+  if install_staged "$tmp" "$src"; then rebuild=1; fi
+  if [ "$rebuild" -eq 1 ] || [ ! -f "$bin" ]; then
+    # Dependency order, same as build_shim: shim_layout_ready() has already installed and checked the header, and
+    # -I"$ROOT" is what makes `#include "shim_layout.h"` resolve to it.
+    gcc -O2 -I"$ROOT" -o "$bin" "$src" \
+      || fail "cannot compile $bin (gcc is already required for shim.so)"
   fi
-  mv "$tmp" "$src" || fail "cannot install the embedded reaper source as $src"
-  printf '%s\n' "$want" > "$stamp" || fail "cannot write the content stamp $stamp"
-  gcc -O2 -o "$bin" "$src" \
-    || fail "cannot compile $bin (gcc is already required for shim.so)"
 }
 
 init_cluster() {
@@ -1617,6 +1720,11 @@ case "${1:-status}" in
     build_reap_helper
     "$ROOT/pg-shm-reap" --list
     ;;
+  shim-dir)  # print the shim's RUNTIME table directory (F-D/F-E): the one place that knows it is shim_layout.h,
+             # so anything that has to clear stale segments asks this script instead of hard-coding a second copy
+             # of the path (a fixture that wiped /tmp/sysvshm after the relocation would have cleared nothing).
+    build_shim
+    printf '%s\n' "$SHIM_VAR_DIR" ;;
   reclaim-shm)  # manual orphan drain (SHIM-F1/F6, F-A-repaired): the drain is WHOLESALE-REFUSING - it first checks
                 # that no postgres-family process runs anywhere in the container, because a live cluster owns many
                 # shim segments while its pidfile records only one (key, id); protecting the recorded pairs is what
@@ -1635,5 +1743,5 @@ case "${1:-status}" in
   sql)
     shift; runuser -u "$PGADMIN_ROLE" -- "$PGBIN/psql" -h 127.0.0.1 -p "$PGPORT" -d "$PGSCRATCH_DB" -c "$*" ;;
   *)
-    echo "usage: pg-local.sh {status|init|ensure|run|stop|reap-shm|shm-list|reclaim-shm|dsn|sql}" ; exit 2 ;;
+    echo "usage: pg-local.sh {status|init|ensure|run|stop|reap-shm|shm-list|shim-dir|reclaim-shm|dsn|sql}" ; exit 2 ;;
 esac

@@ -77,7 +77,10 @@ start_cluster() {  # bring the scratch cluster up inside this invocation and wai
   # postmaster as a child of this invocation, which lives exactly as long as the fixture does.
   pkill -9 -f "postgres -D /workspace/.local/pgdata" > /dev/null 2>&1
   sleep 2
-  rm -f /tmp/sysvshm/* > /dev/null 2>&1
+  # Clear the shim's stale segments — but ASK where they are. They used to be hard-coded as /tmp/sysvshm; since
+  # SHIM-RESIDUALS F-E the table is durable, so a wipe of the old path would clear nothing and leave the fixture
+  # fighting a table it never touched. `shim-dir` reads the path from shim_layout.h via pg-local.sh (one source).
+  rm -f "$(bash "$PGL" shim-dir 2>/dev/null)"/* > /dev/null 2>&1
   bash "$PGL" run > "$TMP/pg-run.log" 2>&1 &
   STOP_CLUSTER=1
   for i in $(seq 1 45); do pg_ready && return 0; sleep 1; done
