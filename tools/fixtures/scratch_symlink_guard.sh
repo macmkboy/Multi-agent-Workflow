@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fixture - scratch symlink containment (TOOLS-GATE5, closing CRITIC-TOOLS-GATE3 finding 2): fixture scratch
-# is never created through, or swept through, a symlink. Five planted cases, every artifact inside this
+# is never created through, or swept through, a symlink. Eight planted cases, every artifact inside this
 # fixture's own scratch tree or a namespace entry this fixture removes on exit:
 #   1. a symlink standing in for the fixture's scratch child  -> scratch_make refuses before it creates
 #   2. a symlink standing in for the scratch ROOT             -> a subshell run refuses before it creates
@@ -9,6 +9,12 @@
 #   4. dotfile leftovers alongside such a link (W-1)          -> the sweep removes the dotfiles too, so the
 #      rollback's rmdir succeeds and the leftover stage has nothing to name
 #   5. a parent holding only a dotfile leftover, no link (W-1) -> the ordinary sweep clears it and proceeds
+#   6. the shim-dir resolver asked a fake pg-local.sh whose answer carries `..` (RESIDUALS F-1) -> the answer
+#      sits inside the allowlist as TEXT but outside it on disk -> named refusal, decoy left intact
+#   7. the same resolver asked a fake pg-local.sh whose answer is a symlink placed inside the expected dir and
+#      pointing outside it (RESIDUALS F-2) -> the same named refusal, link and target untouched
+#   8. the plain valid resolver answer -> rc 0, the canonical expected dir handed over, stand-in segments
+#      cleared and the .meta header kept (the normal recovery path, unchanged)
 # Nothing here needs Postgres or the network; the assertions are about what the filesystem ends up holding.
 set -uo pipefail
 TOOLS="$(cd "$(dirname "$0")/.." && pwd)"
@@ -152,6 +158,91 @@ if [ -e "$SCRATCH_ROOT/dotfile_normal_probe" ]; then
   echo "  FAIL case 5 left its scratch parent behind: $SCRATCH_ROOT/dotfile_normal_probe"; FAILS=$((FAILS + 1))
 else
   echo "  ok   case 5 scratch parent removed after a dotfile sweep"
+fi
+
+# Cases 6-8 (FIXTURES-CONTAINMENT, closing CRITIC-FIXTURES-RESIDUALS findings F-1 and F-2): resolve_shim_var_dir
+# and clear_shim_table_segments live in the shared library yet had NO fixture-level assertion - they were reached
+# only indirectly, through db_existence.sh's recovery path, so "the guard holds" was never actually tested here.
+# All three cases drive the resolver directly against a fake pg-local.sh stub, and run it through
+# shim_clear_attempt - the same caller shape db_existence.sh uses (resolve, then clear ONLY on rc 0) - so what is
+# asserted is the filesystem a caller would leave behind, not just a return code.
+shim_clear_attempt() {  # two args: pg-local.sh stand-in, the directory its answer must be inside.
+  local pgl="$1" want="$2" dir rc
+  dir="$(resolve_shim_var_dir "$pgl" "$want")"; rc=$?
+  if [ "$rc" -ne 0 ]; then printf '%s\n' "$dir"; return 1; fi
+  printf '%s\n' "$dir"
+  clear_shim_table_segments "$dir"
+  return 0
+}
+
+# Case 6 (F-1): the answer's TEXT starts with the expected dir, but a `..` component puts it elsewhere. The
+# resolver used to accept it, and the critic's repro showed the clear destroying files outside the allowlist.
+SHIM_WANT6="$TMP/shimvar_f1"; SHIM_DECOY6="$TMP/decoy_probe_f1"
+mkdir -p "$SHIM_WANT6" "$SHIM_DECOY6/inner"
+printf 'must survive\n' > "$SHIM_DECOY6/payload.txt"   # the shape a maxdepth-1 clear would remove by name
+printf 'deep\n' > "$SHIM_DECOY6/inner/deep.txt"
+printf 'stand-in segment\n' > "$SHIM_WANT6/seg.9"
+cat > "$TMP/pg_dotdot.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "$SHIM_WANT6/../decoy_probe_f1"
+STUB
+out6="$TMP/c6.out"
+shim_clear_attempt "$TMP/pg_dotdot.sh" "$SHIM_WANT6" > "$out6" 2>&1; rc6=$?
+expect_rc "case 6 (answer carries .. and lands outside the expected dir) refuses" 1 "$rc6"
+expect_line "case 6 names the escape as shim-dir-escapes-expected" "shim-dir-escapes-expected" "$out6"
+expect_line "case 6 reports the sweep as SKIPPED with nothing cleared" "the sweep is SKIPPED and nothing was cleared" "$out6"
+expect_present "case 6 left the out-of-tree decoy file intact" "$SHIM_DECOY6/payload.txt"
+expect_present "case 6 left the decoy's nested file intact" "$SHIM_DECOY6/inner/deep.txt"
+expect_present "case 6 left the out-of-tree decoy directory intact" "$SHIM_DECOY6"
+expect_present "case 6 cleared nothing at all, so even the stand-in segment inside the expected dir stands" "$SHIM_WANT6/seg.9"
+
+# Case 7 (F-2): a symlink placed INSIDE the expected dir whose target lies outside it. Acceptance was cosmetic
+# before (the clear is link-safe), but an escape that is only accidentally safe is not a containment rule; the
+# resolver now canonicalises and refuses it by name, so the caller never reaches a removal.
+SHIM_WANT7="$TMP/shimvar_f2"; SHIM_OUTSIDE7="$TMP/outside_target_f2"
+mkdir -p "$SHIM_WANT7" "$SHIM_OUTSIDE7/inner"
+printf 'must survive\n' > "$SHIM_OUTSIDE7/inner/payload.txt"
+ln -s "$SHIM_OUTSIDE7" "$SHIM_WANT7/inner_link"
+cat > "$TMP/pg_link.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "$SHIM_WANT7/inner_link"
+STUB
+out7="$TMP/c7.out"
+shim_clear_attempt "$TMP/pg_link.sh" "$SHIM_WANT7" > "$out7" 2>&1; rc7=$?
+expect_rc "case 7 (answer is a symlink inside the expected dir, target outside) refuses" 1 "$rc7"
+expect_line "case 7 names the escape as shim-dir-escapes-expected" "shim-dir-escapes-expected" "$out7"
+expect_line "case 7 names the resolved location it refused" "$SHIM_OUTSIDE7" "$out7"
+expect_present "case 7 left the planted link itself untouched" "$SHIM_WANT7/inner_link"
+expect_present "case 7 left the out-of-tree target directory intact" "$SHIM_OUTSIDE7"
+expect_present "case 7 left the out-of-tree target's file intact" "$SHIM_OUTSIDE7/inner/payload.txt"
+
+# Case 8: the guard must not weaken the case it exists for. A plain answer naming the expected dir resolves
+# (rc 0), hands over that directory's canonical location, and the clear behaves exactly as in db_existence.sh's
+# recovery path - segments gone, .meta header kept.
+SHIM_WANT8="$TMP/shimvar_valid"
+mkdir -p "$SHIM_WANT8"
+printf 'header\n' > "$SHIM_WANT8/.meta"
+printf 'stand-in segment\n' > "$SHIM_WANT8/seg.1"
+printf 'stand-in segment\n' > "$SHIM_WANT8/seg.2"
+cat > "$TMP/pg_valid.sh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "$SHIM_WANT8"
+STUB
+out8="$TMP/c8.out"
+shim_clear_attempt "$TMP/pg_valid.sh" "$SHIM_WANT8" > "$out8" 2>&1; rc8=$?
+WANT8_PHYS="$(cd "$SHIM_WANT8" && pwd -P)"
+expect_rc "case 8 (plain valid answer) resolves" 0 "$rc8"
+if [ "$(head -1 "$out8")" = "$WANT8_PHYS" ]; then
+  echo "  ok   case 8 handed over the canonical expected dir: $WANT8_PHYS"
+else
+  echo "  FAIL case 8 handed over '$(head -1 "$out8")' instead of the canonical expected dir $WANT8_PHYS"; FAILS=$((FAILS + 1))
+fi
+expect_line "case 8 cleared the stand-in segments and kept the table header" "cleared 2 stale shim-table entr(y|ies) under $WANT8_PHYS" "$out8"
+expect_present "case 8 kept the .meta table header" "$SHIM_WANT8/.meta"
+if [ -e "$SHIM_WANT8/seg.1" ] || [ -e "$SHIM_WANT8/seg.2" ]; then
+  echo "  FAIL case 8 left a stand-in segment behind in $SHIM_WANT8"; FAILS=$((FAILS + 1))
+else
+  echo "  ok   case 8 cleared both stand-in segments (the normal recovery path is unchanged)"
 fi
 
 # No probe artifact - dotfile, directory or link - may survive into the root the leftover stage scans.

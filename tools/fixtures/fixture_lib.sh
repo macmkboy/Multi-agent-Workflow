@@ -392,7 +392,29 @@ resolve_shim_var_dir() {  # two args: pg-local.sh path, the directory its answer
     echo "  NOTE shim-dir-not-a-directory: $out is not an existing directory - the sweep is SKIPPED and nothing was cleared"
     return 1
   fi
-  printf '%s\n' "$out"
+  # Canonical containment (FIXTURES-RESIDUALS F-1 and F-2, closing both containment edges). The arm above is a
+  # test on the ANSWER STRING, so an answer that merely looks like it sits in the allowlist passes it while
+  # living somewhere else: '/…/var/../decoy' (F-1, the clear would delete out-of-tree files) and a SYMLINK named
+  # inside the allowlist that resolves outside it (F-2). So the answer and the expected dir are both asked where
+  # they physically ARE - the same pwd -P idiom scratch_declared_location uses - and containment is re-checked on
+  # those two resolved paths. An answer that canonicalisation moves outside the canonical expected dir is a NAMED
+  # refusal that returns 1 and prints no path, so it can never become a removal operand. The valid case is
+  # untouched: pg-local.sh's answer is a compile-time constant that canonicalises to itself, and what this now
+  # returns is that canonical directory.
+  local want_phys out_phys
+  want_phys="$(cd "$want" 2>/dev/null && pwd -P)"
+  out_phys="$(cd "$out" 2>/dev/null && pwd -P)"
+  if [ -z "$want_phys" ] || [ -z "$out_phys" ]; then
+    echo "  NOTE shim-dir-escapes-expected: neither $want nor the answer $out can be resolved to a physical directory, so containment of the answer cannot be proven - the sweep is SKIPPED and nothing was cleared"
+    return 1
+  fi
+  case "$out_phys" in
+    "$want_phys"|"$want_phys"/*) : ;;
+    *)
+      echo "  NOTE shim-dir-escapes-expected: $pgl answered '$out', which resolves to $out_phys - outside the canonical shim table dir $want_phys - the sweep is SKIPPED and nothing was cleared"
+      return 1 ;;
+  esac
+  printf '%s\n' "$out_phys"
   return 0
 }
 
