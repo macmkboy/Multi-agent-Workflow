@@ -164,3 +164,9 @@ config. Usage patterns:
 
 **Never commit keys to any repo. Never paste keys into agent chat when a file route
 exists.**
+
+---
+
+## SOURCE-TIER ADDENDUM (dated)
+
+- **4 Dec 2026 — pubs.sciepub.com / sciepub.com (Science and Education Publishing, Crossref member 4952): CONDITIONAL ADOPT at citation-mining / regional-domain-evidence tier ONLY.** Use it to discover NGX-specific finance papers and mine bibliographies for canonical versions; never load-bearing without a second independent source or raw NGX replication. Grounds: Beall's List entry; 0 DOAJ-indexed journals despite FAQ claim; Journal of Finance and Accounting has no Editor-in-Chief; 0% Crossref metadata coverage; some article DOIs unregistered (10.12691/jfa-6-1-4 404 in Crossref + handle system) — cite such papers by URL, not DOI. Evidence: /workspace/equityscout/research/20261204-sciepub-domain-assessment/FINDINGS.md (researcher run d609c079).
