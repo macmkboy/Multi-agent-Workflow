@@ -1,0 +1,337 @@
+== bash -n (tools + fixtures) ==
+  bash -n bootstrap-tdd.sh: 0
+  bash -n check.sh: 0
+  bash -n pg-local.sh: 0
+  bash -n fixtures/autowire.sh: 0
+  bash -n fixtures/db_existence.sh: 0
+  bash -n fixtures/fixture_lib.sh: 0
+  bash -n fixtures/node_fail_closed.sh: 0
+  bash -n fixtures/precedence.sh: 0
+  bash -n fixtures/scratch_symlink_guard.sh: 0
+  bash -n fixtures/ts_local_compiler.sh: 0
+bash -n (tools + fixtures): 0
+== fixture inventory covers every file in fixtures/ ==
+  the ONE declaration, read by both this coverage stage and the fixture runner:
+    FIXTURE_HELPERS (sourced, never run) = fixture_lib.sh
+    derived inventory (executed)         = autowire
+db_existence
+node_fail_closed
+precedence
+scratch_symlink_guard
+ts_local_compiler
+  every file under fixtures/ is a declared helper or a top-level *.sh fixture, and every fixture was reached
+fixture inventory covers every file in fixtures/: 0
+== no foreign project names ==
+  clean bootstrap-tdd.sh
+  clean bootstrap-tdd-README.md
+  clean fixtures/autowire.sh
+  clean fixtures/db_existence.sh
+  clean fixtures/fixture_lib.sh
+  clean fixtures/node_fail_closed.sh
+  clean fixtures/precedence.sh
+  clean fixtures/scratch_symlink_guard.sh
+  clean fixtures/ts_local_compiler.sh
+  exclusions, declared rather than hidden:
+  - only the path shape tasks/<run-id>/ (this repo's own provenance links, e.g.
+    tasks/20261201-equityscout-tdd-replication/...): the shape is blanked out first and the REST
+    of the line is still scanned, so a line carrying the run id together with a genuine foreign
+    reference is still caught (CRITIC-BOOTSTRAP-R4 finding 5);
+  - check.sh itself, which has to name the four strings in order to search for them;
+  - pg-local.sh, this harness's scratch-cluster control script: never shipped into a
+    generated repo, and its scratch identity predates this tool (knowledge/local-postgres.md).
+no foreign project names: 0
+== fixture scratch cluster (pg-local ensure) ==
+  attempt 1/4: timeout 90s bash pg-local.sh ensure
+    PG NOTE: a live postmaster (pid 14648) serves /workspace/.local/pgdata - no stale-state cleanup attempted
+    PG FAILED: 127.0.0.1:5433 listens but pg_isready never reported accepting connections within 60s: the cluster is not usable for SQL (see /workspace/.local/pgdata/pg.log)
+    ensure rc=1
+  retry in 10s (cold-start readiness race)
+  attempt 2/4: timeout 90s bash pg-local.sh ensure
+    PG NOTE: a live postmaster (pid 16284) serves /workspace/.local/pgdata - no stale-state cleanup attempted
+    PG UP 127.0.0.1:5433
+    PG UP 127.0.0.1:5433
+    confirmed UP via pg-local.sh status
+fixture scratch cluster (pg-local ensure): 0
+== fixture autowire ==
+  ok   A scaffold of the fully-signalled python repo succeeds (exit 0)
+  ok   A the scaffold report wires pytest from the tests directory
+  ok   A the scaffold report names the pytest config signal
+  ok   A the scaffold report wires the uv dev dependency group
+  ok   A the generated gate carries the uv dev-group flags
+  ok   A the generated gate names the wired command
+  ok   A a repo whose pytest config sets testpaths runs bare pytest
+    test deps: [dependency-groups] dev (uv run --group dev)
+    == ruff check (.) ==
+    All checks passed!
+    ruff check (.): 0
+    == ruff format --check (.) ==
+    2 files already formatted
+    ruff format --check (.): 0
+    == mypy (./.) ==
+    mypy (./.): 0
+    test DB: none (no Postgres dependency detected in this repo's manifests)
+    == pytest (.) ==
+    .                                                                        [100%]
+    1 passed in 0.19s
+    pytest (.): 0
+    node stages: N/A (no package.json detected)
+    DONE: check.sh exit 0
+  ok   A the wired repo gate exits 0 (exit 0)
+  ok   A the mypy stage is ON because [tool.mypy] is configured
+  ok   A the mypy stage was called on the package directory
+  ok   A the pytest stage ran and passed
+  ok   A a configured mypy is never reported as a gap
+  ok   A it prints the DONE verdict
+  ok   A2 scaffold of the tests-directory repo succeeds (exit 0)
+  ok   A2 the scaffold report names the tests directory signal
+  ok   A2 the generated gate points pytest at that directory
+    test deps: not wired - no [dependency-groups] dev, no dev extra and no requirements-dev.txt
+    == ruff check (.) ==
+    All checks passed!
+    ruff check (.): 0
+    == ruff format --check (.) ==
+    2 files already formatted
+    ruff format --check (.): 0
+    mypy (.): not wired - no mypy config (no [tool.mypy], mypy.ini, .mypy.ini or setup.cfg [mypy]; configure one and this stage turns on)
+    test DB: none (no Postgres dependency detected in this repo's manifests)
+    == pytest (.) ==
+    .                                                                        [100%]
+    1 passed in 0.42s
+    pytest (.): 0
+    node stages: N/A (no package.json detected)
+    DONE: check.sh exit 0
+  ok   A2 the tests-directory gate exits 0 (exit 0)
+  ok   A2 the pytest stage ran and passed
+  ok   B scaffold of the root-test-file repo succeeds (exit 0)
+  ok   B the scaffold report wires pytest from a root test file
+  ok   B the scaffold report says no pytest config was found
+    test deps: not wired - no [dependency-groups] dev, no dev extra and no requirements-dev.txt
+    == ruff check (.) ==
+    All checks passed!
+    ruff check (.): 0
+    == ruff format --check (.) ==
+    2 files already formatted
+    ruff format --check (.): 0
+    mypy (.): not wired - no mypy config (no [tool.mypy], mypy.ini, .mypy.ini or setup.cfg [mypy]; configure one and this stage turns on)
+    test DB: none (no Postgres dependency detected in this repo's manifests)
+    == pytest (.) ==
+    .                                                                        [100%]
+    1 passed in 0.05s
+    pytest (.): 0
+    node stages: N/A (no package.json detected)
+    DONE: check.sh exit 0
+  ok   B a not-wired mypy stage does not make the gate red (exit 0)
+  ok   B mypy names its gap
+  ok   B the pytest stage still ran and passed
+  ok   B it prints the DONE verdict
+  ok   C scaffold of the manifest-only repo succeeds (exit 0)
+  ok   C the scaffold report names the pytest gap
+  ok   C the scaffold report names the dev-deps gap
+  ok   C the generated gate keeps the gap as a printed reason
+    test deps: not wired - no [dependency-groups] dev, no dev extra and no requirements-dev.txt
+    == ruff check (.) ==
+    All checks passed!
+    ruff check (.): 0
+    == ruff format --check (.) ==
+    1 file already formatted
+    ruff format --check (.): 0
+    mypy (.): not wired - no mypy config (no [tool.mypy], mypy.ini, .mypy.ini or setup.cfg [mypy]; configure one and this stage turns on)
+    test DB: none (no Postgres dependency detected in this repo's manifests)
+    pytest: not wired - no test layout detected (no pytest config, no tests/ directory with test files, no root test_*.py and no conftest.py in .)
+    pytest: add a tests/ directory (or a pytest config) or wire this stage to the repo's real test command,
+    pytest: then re-run bootstrap-tdd.sh --force to re-detect it. Deleting or emptying this stage is not a fix.
+    node stages: N/A (no package.json detected)
+    NOT DONE: check.sh exit 1 - see failures above
+  ok   C the gate prints the pytest gap line
+  ok   C the gate prints the dev-deps gap line
+  ok   C the pytest gap says what to do about it
+  ok   C an unwired test stage stays a named red, never a silent skip (exit 1)
+  ok   C it prints the NOT DONE verdict
+  ok   C an unwired test stage is never dressed up as done
+  ok   D1 scaffold of the dev-extra repo succeeds (exit 0)
+  ok   D1 the generated gate selects the named uv extra
+  ok   D1 the scaffold report names the extra as the source
+  ok   D2 scaffold of the requirements-dev repo succeeds (exit 0)
+  ok   D2 the scaffold report names requirements-dev.txt
+  ok   D2 the generated gate names the operator install step
+  ok   D2 no uv group flag is invented for a non-uv project
+  ok   D3 scaffold of the [tool.uv] dev-dependencies repo succeeds (exit 0)
+  ok   D3 the scaffold report names the uv dev-dependencies signal
+  ok   D3 uv reaches them by default, so no flag is invented
+  ok   E scaffold of the conftest-only repo succeeds (exit 0)
+  ok   E the scaffold report wires pytest from conftest.py
+  ok   E the generated gate runs bare pytest in the project root
+  ok   E no test path is invented for it
+autowire: assertions green
+fixture autowire: 0
+== fixture db_existence ==
+  ok   scaffold succeeds (exit 0)
+  -- run 1: resolved database does not exist, network poisoned --
+    gate| == ruff check (.) ==
+    gate| ruff check (.): 0
+    gate| == ruff format --check (.) ==
+    gate| ruff format --check (.): 0
+    gate| test DB: DSN resolved by uv run --no-sync python -m dsn_env
+    gate| test DB: server 127.0.0.1:5433 accepting connections (pg_isready rc=0; listening is not the same as existing)
+    gate| test DB: dbgate_fix3_test NOT FOUND on 127.0.0.1:5433 (role dbgate_fix3 does not exist on the scratch cluster)
+    gate| pytest: SKIPPED (its scratch database dbgate_fix3_test does not exist; provisioning it is the fix, weakening this stage is not)
+    gate| NOT DONE: check.sh exit 1 - see failures above
+  ok   absent database exits 1 (exit 1)
+  ok   DSN resolved with no driver install
+  ok   probe names the database and endpoint
+  ok   provisioning command is printed
+  ok   admin role described as a role name, not a credential
+  ok   pytest is skipped rather than run blind
+  ok   an absent database is never DONE
+  ok   provisioning the throwaway role and database succeeds (exit 0)
+  -- run 2: same poisoned network, database now exists --
+    gate| == ruff check (.) ==
+    gate| ruff check (.): 0
+    gate| == ruff format --check (.) ==
+    gate| ruff format --check (.): 0
+    gate| test DB: DSN resolved by uv run --no-sync python -m dsn_env
+    gate| test DB: server 127.0.0.1:5433 accepting connections (pg_isready rc=0; listening is not the same as existing)
+    gate| test DB: dbgate_fix3_test EXISTS on 127.0.0.1:5433 as role dbgate_fix3 (psql select 1 -> 1)
+    gate| == pytest (.) ==
+    gate| pytest (.): 0
+    gate| DONE: check.sh exit 0
+  ok   probe reports the database EXISTS
+  ok   the suite ran
+  ok   existing database exits 0 (exit 0)
+  ok   the gate prints the DONE verdict
+  ok   the generated gate prints the named provisioning command for the operator
+  ok   the generated gate provisions nothing: pg-local.sh appears only as a printed label
+db_existence: assertions green
+fixture db_existence: 0
+== fixture node_fail_closed ==
+  ok   scaffold of the test-less package succeeds (exit 0)
+  ok   node package with no test script exits 1 (exit 1)
+  ok   it names the reason
+  ok   it prints the NOT DONE verdict
+  ok   it is not dressed up as done
+  ok   scaffold of the wired package succeeds (exit 0)
+  ok   node package wired to node --test exits 0 (exit 0)
+  ok   the test stage ran and passed
+  ok   it prints the DONE verdict
+  ok   scaffold of the vitest-config package succeeds (exit 0)
+  ok   vitest config with a repo-local runner exits 0 (exit 0)
+  ok   the gate wired the repo-local vitest runner
+  ok   the runner was called with run
+  ok   the unwired typecheck stage is named as a gap
+  ok   a gap in a tooling stage does not make the gate red
+  ok   it prints the DONE verdict
+  ok   scaffold of the runner-less jest package succeeds (exit 0)
+  ok   jest config with no repo-local runner exits 1 (exit 1)
+  ok   it names the missing runner
+  ok   it says it will not fetch one
+  ok   no registry error means no fetch was attempted
+node_fail_closed: assertions green
+fixture node_fail_closed: 0
+== fixture precedence ==
+  ok   case A (no flag, no env) runs (exit 0)
+  ok   case A derives database and role from the repo name
+  ok   case A cites derivation as the source
+  ok   case B (env only) runs (exit 0)
+  ok   case B takes the env pair
+  ok   case B cites the env as the source
+  ok   case C (flag only) runs (exit 0)
+  ok   case C takes the flag pair
+  ok   case C cites the flag as the source
+  ok   case D (flag AND env) runs (exit 0)
+  ok   case D the flag pair wins
+  ok   case D the env pair does not win
+  ok   case D no env source is cited
+  ok   case E writes the repo (exit 0)
+  ok   case E the written DSN rule carries the flag role
+  ok   case E the written DSN rule carries the flag database
+  ok   case E the written DSN rule ignores the env pair
+  ok   case E the generated gate parses
+precedence: assertions green
+fixture precedence: 0
+== fixture scratch_symlink_guard ==
+  ok   case 1 (planted symlinked scratch child) refuses (exit 1)
+  ok   case 1 names the symlink and its target
+  ok   case 1 says scratch is never created through a symlink
+  ok   case 1 created nothing at the link's target
+  ok   case 2 (planted symlinked scratch root) refuses (exit 1)
+  ok   case 2 names the symlink and its target
+  ok   case 2 created nothing at the root link's target
+  ok   case 3 (symlink among stale entries) refuses (exit 1)
+  ok   case 3 names the symlinked stale child and its target
+  ok   case 3 fails the fixture rather than run through the link
+  ok   case 3 still swept the genuine stale entries
+  ok   case 3 left the link target's file untouched
+  ok   case 3 left the link target's directory untouched
+  ok   case 3 left no scratch parent behind (rollback rmdirs what it created)
+  ok   case 4 (dotfile leftovers plus a link) refuses (exit 1)
+  ok   case 4 names the symlinked stale child and its target
+  ok   case 4 swept every entry it listed, dotfiles included
+  ok   case 4 did not report an uncleared parent it had claimed to sweep
+  ok   case 4 left the link target's file untouched
+  ok   case 4 swept the dotfile dir, the dotfile and the plain dir
+  ok   case 4 rollback rmdir succeeded because the sweep left the parent empty
+  ok   case 5 (dotfile-only leftover, no link) sweeps it and proceeds (exit 0)
+  ok   case 5 swept the dotfile and said so
+  ok   case 5 scratch parent removed after a dotfile sweep
+  ok   case 6 (answer carries .. and lands outside the expected dir) refuses (exit 1)
+  ok   case 6 names the escape as shim-dir-escapes-expected
+  ok   case 6 reports the sweep as SKIPPED with nothing cleared
+  ok   case 6 left the out-of-tree decoy file intact
+  ok   case 6 left the decoy's nested file intact
+  ok   case 6 left the out-of-tree decoy directory intact
+  ok   case 6 cleared nothing at all, so even the stand-in segment inside the expected dir stands
+  ok   case 7 (answer is a symlink inside the expected dir, target outside) refuses (exit 1)
+  ok   case 7 names the escape as shim-dir-escapes-expected
+  ok   case 7 names the resolved location it refused
+  ok   case 7 left the planted link itself untouched
+  ok   case 7 left the out-of-tree target directory intact
+  ok   case 7 left the out-of-tree target's file intact
+  ok   case 8 (plain valid answer) resolves (exit 0)
+  ok   case 8 handed over the canonical expected dir: /workspace/_scratch_boot_tdd/scratch_symlink_guard/zrvhJR/shimvar_valid
+  ok   case 8 cleared the stand-in segments and kept the table header
+  ok   case 8 kept the .meta table header
+  ok   case 8 cleared both stand-in segments (the normal recovery path is unchanged)
+  ok   no probe artifact left in /workspace/_scratch_boot_tdd
+  ok   no dotfile probe artifact left anywhere under /workspace/_scratch_boot_tdd
+scratch_symlink_guard: assertions green
+fixture scratch_symlink_guard: 0
+== fixture ts_local_compiler ==
+  ok   scaffold of the TS package succeeds (exit 0)
+  ok   TS package with no repo-local compiler exits 1 (exit 1)
+  ok   the red stage is named
+  ok   the gate says it will not fetch a compiler
+  ok   no registry error means no fetch was attempted
+  ok   no refused proxy connection was attempted
+  ok   no DNS failure was attempted
+  ok   the generated gate contains no npx command (npx appears only inside prose)
+  ok   scaffold of the second TS package succeeds (exit 0)
+  ok   TS package with a repo-local compiler exits 0 (exit 0)
+  ok   it prints the DONE verdict
+  ok   the repo-local compiler received --project
+  ok   the repo-local compiler received --noEmit
+  ok   the repo-local compiler received the tsconfig path
+  ok   scaffold of the alias-script package succeeds (exit 0)
+  ok   a package with a check:types script exits 0 (exit 0)
+  ok   the gate wired the named script
+  ok   the repo own entry point actually ran
+  ok   a wired typecheck is never reported as a gap
+  ok   it prints the DONE verdict
+  ok   scaffold of the no-tsconfig package succeeds (exit 0)
+  ok   no tsconfig and no typecheck script exits 0 (exit 0)
+  ok   the gap is named
+  ok   the gap says the gate will not assume a global compiler
+  ok   the test stage still ran
+  ok   it prints the DONE verdict
+ts_local_compiler: assertions green
+fixture ts_local_compiler: 0
+== no fixture scratch left behind ==
+  clean: nothing left inside /workspace/_scratch_boot_tdd and no _scratch_boot* tree in /workspace
+    (expected root /workspace/_scratch_boot_tdd plus one parent per fixture: autowire
+db_existence
+node_fail_closed
+precedence
+scratch_symlink_guard
+ts_local_compiler)
+no fixture scratch left behind: 0
+DONE: tools/check.sh exit 0
+CHECKSH_EXIT=0

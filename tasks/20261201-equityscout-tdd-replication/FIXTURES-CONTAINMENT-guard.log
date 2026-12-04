@@ -1,0 +1,45 @@
+  ok   case 1 (planted symlinked scratch child) refuses (exit 1)
+  ok   case 1 names the symlink and its target
+  ok   case 1 says scratch is never created through a symlink
+  ok   case 1 created nothing at the link's target
+  ok   case 2 (planted symlinked scratch root) refuses (exit 1)
+  ok   case 2 names the symlink and its target
+  ok   case 2 created nothing at the root link's target
+  ok   case 3 (symlink among stale entries) refuses (exit 1)
+  ok   case 3 names the symlinked stale child and its target
+  ok   case 3 fails the fixture rather than run through the link
+  ok   case 3 still swept the genuine stale entries
+  ok   case 3 left the link target's file untouched
+  ok   case 3 left the link target's directory untouched
+  ok   case 3 left no scratch parent behind (rollback rmdirs what it created)
+  ok   case 4 (dotfile leftovers plus a link) refuses (exit 1)
+  ok   case 4 names the symlinked stale child and its target
+  ok   case 4 swept every entry it listed, dotfiles included
+  ok   case 4 did not report an uncleared parent it had claimed to sweep
+  ok   case 4 left the link target's file untouched
+  ok   case 4 swept the dotfile dir, the dotfile and the plain dir
+  ok   case 4 rollback rmdir succeeded because the sweep left the parent empty
+  ok   case 5 (dotfile-only leftover, no link) sweeps it and proceeds (exit 0)
+  ok   case 5 swept the dotfile and said so
+  ok   case 5 scratch parent removed after a dotfile sweep
+  ok   case 6 (answer carries .. and lands outside the expected dir) refuses (exit 1)
+  ok   case 6 names the escape as shim-dir-escapes-expected
+  ok   case 6 reports the sweep as SKIPPED with nothing cleared
+  ok   case 6 left the out-of-tree decoy file intact
+  ok   case 6 left the decoy's nested file intact
+  ok   case 6 left the out-of-tree decoy directory intact
+  ok   case 6 cleared nothing at all, so even the stand-in segment inside the expected dir stands
+  ok   case 7 (answer is a symlink inside the expected dir, target outside) refuses (exit 1)
+  ok   case 7 names the escape as shim-dir-escapes-expected
+  ok   case 7 names the resolved location it refused
+  ok   case 7 left the planted link itself untouched
+  ok   case 7 left the out-of-tree target directory intact
+  ok   case 7 left the out-of-tree target's file intact
+  ok   case 8 (plain valid answer) resolves (exit 0)
+  ok   case 8 handed over the canonical expected dir: /workspace/_scratch_boot_tdd/scratch_symlink_guard/EH0ipN/shimvar_valid
+  ok   case 8 cleared the stand-in segments and kept the table header
+  ok   case 8 kept the .meta table header
+  ok   case 8 cleared both stand-in segments (the normal recovery path is unchanged)
+  ok   no probe artifact left in /workspace/_scratch_boot_tdd
+  ok   no dotfile probe artifact left anywhere under /workspace/_scratch_boot_tdd
+scratch_symlink_guard: assertions green

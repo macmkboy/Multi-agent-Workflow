@@ -73,6 +73,80 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
    instead of being run against a backend that does not exist. `test DB: none` when the repo has
    no Postgres dependency.
 
+## Detection rules (what the generator wires, and what it names as a gap)
+
+Phase 1b of `bootstrap-tdd.sh` reads the target repo's own layout and bakes the result into the
+generated `scripts/check.sh` config block (`PYTEST_*`, `DEV_DEPS_*`, `UV_RUN_FLAGS`, `MYPY_CONFIG`,
+plus a `# Detected test command: ...` line). A signal wires a real command; no signal prints
+`not wired - <reason>`. Nothing is installed, fetched or guessed to make a stage look green.
+
+**Python test command (pytest stage)** - first signal wins:
+
+1. pytest config in the project root (`pyproject.toml [tool.pytest.ini_options]`,
+   `setup.cfg [tool:pytest]`, `pytest.ini`, `tox.ini [pytest]`) -> `pytest -q -x`; the config itself
+   supplies `testpaths`/`addopts`, so no path is invented.
+2. a `tests/` directory holding `test_*.py` / `*_test.py` -> `pytest -q -x tests`.
+3. a root `test_*.py` / `*_test.py` file -> bare `pytest -q -x` in the project root.
+4. a root `conftest.py` -> bare `pytest -q -x`.
+5. none -> `pytest: not wired - no test layout detected (...)`. The gate stays red with the reason
+   named; add a `tests/` directory or a pytest config and re-run with `--force` to re-detect.
+
+**Dev-dependency source (how `uv run` reaches ruff/pytest/mypy)** - first signal wins:
+
+1. `[dependency-groups] dev` -> `uv run --group dev`.
+2. `[project.optional-dependencies] dev` -> `uv run --extra dev` (the uv spelling of an extra:
+   `--with` takes a package spec, an extra name needs `--extra`).
+3. `[tool.uv] dev-dependencies` -> plain `uv run`; uv reaches them by default, so no flag is invented.
+4. `requirements-dev.txt` -> the line `pip install -r requirements-dev.txt` is printed as the
+   operator's step; the gate itself installs nothing.
+5. `setup.py` with `extras_require["dev"]` -> `pip install -e .[dev]`, same rule.
+6. none -> `test deps: not wired - no [dependency-groups] dev, no dev extra and no
+   requirements-dev.txt`. Informational: the ruff/pytest stages stay red if their tool is missing.
+
+**mypy stage** turns on only when a mypy config actually exists: `pyproject.toml [tool.mypy]`,
+`mypy.ini`, `.mypy.ini`, or `setup.cfg` `[mypy]`/`[mypy.*]`. Otherwise
+`mypy (<root>): not wired - no mypy config (...)` and the gate stays green - an unconfigured repo is
+not a failing one, and the stage turns itself on as soon as the config exists.
+
+**Node test command** (per detected `package.json` root) - first signal wins:
+
+1. `scripts.test` -> `npm run test`.
+2. `vitest.config.{ts,js,mjs,cjs}` - or a `vitest` entry in the package's own dependency list ->
+   `node_modules/.bin/vitest run`.
+3. `jest.config.{js,ts,mjs,cjs}` or a `jest` entry in the package's own dependency list ->
+   `node_modules/.bin/jest --ci`.
+4. node test files (`*.test.js`, `*.test.mjs`, `*.test.ts`, `test_*.js`) -> `node --test`
+   (node's own runner: no install, no network).
+5. none -> `node test (<root>): not wired - no test script or jest/vitest config found`, and the
+   package stays red: a detected node package that runs no tests cannot certify itself as done
+   (CRITIC-BOOTSTRAP-R2; `fixtures/node_fail_closed.sh` proves it).
+
+A jest/vitest config whose runner is not installed in the package is a named red
+(`no repo-local jest runner`, `no repo-local vitest runner`, "the gate will not fetch a runner
+through npx"), never an `npx` download - the same rule the compiler already follows.
+
+**TS typecheck (gate 15)** - first signal wins:
+
+1. a `typecheck`, `type-check`, `ts-check` or `check:types` script -> `npm run <that name>`.
+2. a `tsconfig.json` -> the repo-local compiler only: `node_modules/.bin/tsc -b --force` when the
+   config carries project references, else `node_modules/.bin/tsc --project tsconfig.json --noEmit
+   --pretty false`. No repo-local compiler is a named red; the gate never assumes a global `tsc`.
+3. neither -> `tsc (<root>): not wired - no typecheck script and no tsconfig.json`, informational
+   (nothing in that package is TypeScript).
+
+**Named test-database provisioning is unchanged.** The gate still names the backend it probed, prints
+the one provisioning command (`CREATE ROLE ... LOGIN` / `CREATE DATABASE ... OWNER ...`) for the
+operator, and refuses to run tests against a database that does not exist. Neither the scaffolder nor
+the generated gate provisions anything: `pg-local.sh` appears in a generated gate only as a printed
+label for the harness script, never as a command it runs (`fixtures/db_existence.sh` asserts both).
+
+**Red gaps and informational gaps.** Two kinds of `not wired` line exist on purpose. A *tooling* gap
+(mypy, typecheck, dev-dependency source, lint/format script) prints its reason and leaves the gate
+green. A *test-execution* gap (no pytest layout, no node test signal, a runner config with no
+repo-local runner) prints its reason and keeps the gate red, because a repo whose tests never ran is
+not done. Fixtures hold the line both ways: `ts_local_compiler.sh` C/D and `node_fail_closed.sh` C
+are green cases with named gaps; `autowire.sh` C and `node_fail_closed.sh` A/D are red cases.
+
 ## What it deliberately does NOT do
 
 - Never overwrites an existing target without `--force` (detect + report instead).
@@ -86,12 +160,15 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
 
 ## Manual follow-ups the tool cannot automate
 
-1. **Pick the repo's real test command.** The skeleton uses `uv run pytest -q -x` /
-   `npm run test` as defaults. Repos with a split like the mixed-stack reference (backend/core/data split,
-   frontend `npm run qa`) need the stage commands edited to the real ones - edit the
-   stages, never delete them. A detected node package that has no `test` script at all is
-   red until one is wired (`node --test`, vitest, or the repo's own runner): that stage is a
-   gate, not a suggestion, and it is the unit's own test script that makes it green.
+1. **Pick the repo's real test command when its layout is unusual.** Phase 1b wires the common
+   layouts by itself (see "Detection rules"): a pytest config, a `tests/` directory, a root
+   `test_*.py`, a `conftest.py`, a `scripts.test`, a jest/vitest config or node test files all become
+   real stage commands, and anything without a signal prints `not wired - <reason>` instead of a
+   guessed command. Repos with a split like the mixed-stack reference (backend/core/data split,
+   frontend `npm run qa`) still need the stage commands edited to the real ones - edit the
+   stages, never delete them. A detected node package with no test signal at all is red until one
+   is wired (`node --test`, vitest, or the repo's own runner): that stage is a gate, not a
+   suggestion, and it is the unit's own test script that makes it green.
 2. **Dev-dependencies for the gate.** Add ruff / mypy / pytest (or eslint / prettier
    / typescript / vitest) to the repo's dev group so `uv run` / `npm` fallbacks are
    reproducible offline.
@@ -127,14 +204,17 @@ bash /workspace/multiagent/tools/bootstrap-tdd.sh -h          # usage header onl
    (contract fuzzing when an OpenAPI contract exists; sampled mutation testing of
    pure functions) with dev-only deps and wall-clock budgets - the fast gate never
    runs them. See the pilot repo scripts/release-check.sh as the working model.
-6. **Typecheck config.** Turn mypy on (`[tool.mypy]`) or add a `typecheck` npm script
-   when the repo should be typed; the skeleton then runs those stages automatically. The
-   fallback runs the **repo-local** `node_modules/.bin/tsc --project tsconfig.json` at each
-   detected package root only - a package with no local typescript is a named red stage
+6. **Typecheck config.** Turn mypy on (`pyproject.toml [tool.mypy]`, `mypy.ini`, `.mypy.ini` or
+   `setup.cfg [mypy]`) or add a `typecheck` / `type-check` / `ts-check` / `check:types` npm script
+   when the repo should be typed; the gate wires those stages as soon as the config exists and names
+   the gap (`not wired - no mypy config`, `not wired - no typecheck script and no tsconfig.json`)
+   while it does not. The typecheck fallback runs the **repo-local**
+   `node_modules/.bin/tsc --project tsconfig.json --noEmit` at each detected package root only - a
+   package with no local typescript is a named red stage
    (`tsc (<root>): NOT DONE: no repo-local TypeScript compiler`), never an `npx` download - so
-   typescript belongs in the package's dev dependencies, and a repo with project references or
-   several tsconfigs wires `tsc -b` into its own `typecheck` script (gate 15 needs every affected
-   project compiled, not just the root).
+   typescript belongs in the package's dev dependencies, and a tsconfig with project references is
+   compiled with the repo-local `tsc -b --force` (gate 15 needs every affected project compiled, not
+   just the root).
 
 ## Verified 2026-11-30 (builder run, outputs pasted in the run record)
 
@@ -356,3 +436,25 @@ Full outputs: `tasks/20261201-equityscout-tdd-replication/BOOT-FIX4-STATUS.md`.
   fixture silently execute code the gate never listed, reviewed or cleaned up; refusing keeps the leftover
   and ownership model sound. The alternative (resolve and report) was rejected because it still runs
   out-of-tree code.
+
+## Updated 2026-12-04 (W2-BOOTSTRAP-AUTOWIRE; provenance: tasks/20261201-equityscout-tdd-replication/)
+
+- Phase 1b detection was added: the generator now reads the target repo's test layout, dev-dependency
+  source and mypy config, and the generated gate carries the commands those signals name instead of
+  template placeholders. The rules and their priority order are the "Detection rules" section above.
+- Honest gaps replaced placeholders: every stage with no signal prints `not wired - <reason>`. A
+  tooling gap (mypy, typecheck, dev-deps source) leaves the gate green; a test-execution gap keeps it
+  red, because a repo whose tests never ran is not done. No stage was invented, emptied or made a
+  silent no-op.
+- Proved by `fixtures/autowire.sh` (new: pytest ladder A/A2/B/C/E, dev-deps ladder D1/D2/D3, mypy
+  on/off), `fixtures/node_fail_closed.sh` (vitest config wired through its repo-local runner; jest
+  config without a runner named red, no npx), `fixtures/ts_local_compiler.sh` (a `check:types` script
+  wired by name; no-script-no-tsconfig gap stays green) and `fixtures/db_existence.sh` (the gate
+  prints the named provisioning command and runs no cluster-admin tool itself). RED state first: the
+  same fixtures failed 25 / 8 / 4 assertions against the pre-unit generator.
+- Preserved unchanged: the named-DB provisioning guidance (pg-local.sh stays a printed label, the
+  derived test database is provisioned once by the operator), the single DSN rule, `pytest: SKIPPED`
+  when the resolved database is absent, and the repo-local-compiler rule. `pg-local.sh` and the
+  canonical `tools/check.sh` were not touched.
+- Out of scope, respected: no package installed, no network, no git command, no change to any repo
+  other than `tools/`.

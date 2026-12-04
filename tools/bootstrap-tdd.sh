@@ -221,6 +221,161 @@ if [ "$HAS_PG" -eq 1 ]; then log "  postgres: yes (evidence: $PG_EVIDENCE)"; els
 log "  stack: $STACK"
 log "  .env and secret files are never read or written by this tool"
 
+# ---- phase 1b: command detection (what the generated gate will actually run) --------------
+# One detector per question. Each names the signal it used, or states in one reason why nothing was
+# found. Nothing here runs a command, installs a dependency or reads a secret: a stage with no signal
+# stays a named gap in the generated gate instead of getting an invented command (gate 5).
+PY_ROOT_ABS="$REPO"
+if [ -n "$PY_ROOT" ] && [ "$PY_ROOT" != "." ]; then PY_ROOT_ABS="$REPO/$PY_ROOT"; fi
+PYTEST_WIRED="not-wired"; PYTEST_TARGET=""; PYTEST_REASON=""
+DEV_DEPS_STATE="not-wired"; DEV_DEPS_SIGNAL=""; DEV_DEPS_HINT=""; UV_RUN_FLAGS=""
+DEV_DEPS_REASON="no [dependency-groups] dev, no dev extra and no requirements-dev.txt"
+MYPY_CONFIG=""
+
+pyproject_entry_present() {  # $1=file $2=exact section header $3=key assigned under that section
+  local file="$1" section="$2" key="$3"
+  [ -r "$file" ] || return 1
+  awk -v section="$section" -v key="$key" '
+    { line = $0; sub(/^[[:space:]]+/, "", line) }
+    line == section { in_section = 1; next }
+    line ~ /^\[/ { in_section = 0 }
+    in_section {
+      name = line; sub(/[[:space:]]*=.*$/, "", name); gsub(/"/, "", name)
+      if (name == key) found = 1
+    }
+    END { exit found ? 0 : 1 }
+  ' "$file"
+}
+
+pytest_config_of() {  # one arg: python project root. Echoes the config file that configures pytest, else empty.
+  local root="$1"
+  if [ -r "$root/pyproject.toml" ] && grep -qF "[tool.pytest.ini_options]" "$root/pyproject.toml"; then
+    printf 'pyproject.toml [tool.pytest.ini_options]'; return 0
+  fi
+  if [ -r "$root/setup.cfg" ] && grep -qE '^\[tool:pytest\]' "$root/setup.cfg"; then
+    printf 'setup.cfg [tool:pytest]'; return 0
+  fi
+  if [ -f "$root/pytest.ini" ]; then printf 'pytest.ini'; return 0; fi
+  if [ -r "$root/tox.ini" ] && grep -qE '^\[pytest\]' "$root/tox.ini"; then printf 'tox.ini [pytest]'; return 0; fi
+  printf ''
+}
+
+first_test_file() {  # $1=dir $2=maxdepth. Echoes the first Python test file under dir, empty when there is none.
+  [ -d "$1" ] || return 0
+  find "$1" -maxdepth "$2" -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print -quit 2>/dev/null
+}
+
+detect_pytest() {  # no args, reads PY_ROOT_ABS: sets PYTEST_WIRED, PYTEST_TARGET, PYTEST_REASON
+  local cfg testfile
+  cfg="$(pytest_config_of "$PY_ROOT_ABS")"
+  if [ -n "$cfg" ]; then
+    PYTEST_WIRED="wired"; PYTEST_TARGET=""; PYTEST_REASON="pytest config: $cfg"
+    return 0
+  fi
+  if [ -d "$PY_ROOT_ABS/tests" ]; then
+    testfile="$(first_test_file "$PY_ROOT_ABS/tests" 3)"
+    if [ -n "$testfile" ]; then
+      PYTEST_WIRED="wired"; PYTEST_TARGET="tests"
+      PYTEST_REASON="tests/ directory holding $(basename "$testfile") (no pytest config)"
+      return 0
+    fi
+  fi
+  testfile="$(first_test_file "$PY_ROOT_ABS" 1)"
+  if [ -n "$testfile" ]; then
+    PYTEST_WIRED="wired"; PYTEST_TARGET=""
+    PYTEST_REASON="root test_*.py file: $(basename "$testfile") (no pytest config, no tests/ directory)"
+    return 0
+  fi
+  if [ -f "$PY_ROOT_ABS/conftest.py" ]; then
+    PYTEST_WIRED="wired"; PYTEST_TARGET=""
+    PYTEST_REASON="conftest.py at the project root (no pytest config, no test file found)"
+    return 0
+  fi
+  PYTEST_REASON="no test layout detected (no pytest config, no tests/ directory with test files, no root test_*.py and no conftest.py in $PY_ROOT)"
+}
+
+detect_dev_deps() {  # no args, reads PY_ROOT_ABS: sets DEV_DEPS_STATE, DEV_DEPS_SIGNAL, DEV_DEPS_HINT, UV_RUN_FLAGS
+  local py="$PY_ROOT_ABS/pyproject.toml"
+  if pyproject_entry_present "$py" "[dependency-groups]" "dev"; then
+    DEV_DEPS_STATE="wired"; DEV_DEPS_SIGNAL="[dependency-groups] dev"; DEV_DEPS_HINT="uv run --group dev"
+    UV_RUN_FLAGS="--group dev"
+    return 0
+  fi
+  if pyproject_entry_present "$py" "[project.optional-dependencies]" "dev"; then
+    DEV_DEPS_STATE="wired"; DEV_DEPS_SIGNAL="project.optional-dependencies dev extra"; DEV_DEPS_HINT="uv run --extra dev"
+    UV_RUN_FLAGS="--extra dev"
+    return 0
+  fi
+  if pyproject_entry_present "$py" "[tool.uv]" "dev-dependencies"; then
+    DEV_DEPS_STATE="wired"; DEV_DEPS_SIGNAL="[tool.uv] dev-dependencies"
+    DEV_DEPS_HINT="uv run reaches the uv dev dependencies by default (no flag needed)"
+    return 0
+  fi
+  if [ -f "$PY_ROOT_ABS/requirements-dev.txt" ]; then
+    DEV_DEPS_STATE="hint"; DEV_DEPS_SIGNAL="requirements-dev.txt"
+    DEV_DEPS_HINT="pip install -r requirements-dev.txt is the operator step; no uv group exists here"
+    return 0
+  fi
+  if [ -f "$PY_ROOT_ABS/setup.py" ] && grep -qE 'extras_require' "$PY_ROOT_ABS/setup.py" \
+     && grep -qE '"dev"' "$PY_ROOT_ABS/setup.py"; then
+    DEV_DEPS_STATE="hint"; DEV_DEPS_SIGNAL="setup.py extras_require dev"
+    DEV_DEPS_HINT="pip install -e .[dev] is the operator step; no uv group exists here"
+    return 0
+  fi
+}
+
+detect_mypy() {  # no arg: python project root. Echoes the config that turns mypy on, empty when there is none.
+  local root="$1"
+  if [ -r "$root/pyproject.toml" ] && grep -qF "[tool.mypy]" "$root/pyproject.toml"; then
+    printf 'pyproject.toml [tool.mypy]'; return 0
+  fi
+  if [ -f "$root/mypy.ini" ]; then printf 'mypy.ini'; return 0; fi
+  if [ -f "$root/.mypy.ini" ]; then printf '.mypy.ini'; return 0; fi
+  if [ -r "$root/setup.cfg" ] && grep -qE '^\[mypy' "$root/setup.cfg"; then printf 'setup.cfg [mypy]'; return 0; fi
+  printf ''
+}
+
+log "phase 1b: command detection (what the generated gate will run)"
+if [ "$HAS_PY" -eq 1 ]; then
+  detect_pytest
+  detect_dev_deps
+  MYPY_CONFIG="$(detect_mypy "$PY_ROOT_ABS")"
+  if [ "$PYTEST_WIRED" = "wired" ]; then
+    log "  pytest stage: wired - $PYTEST_REASON"
+  else
+    log "  pytest stage: not wired - $PYTEST_REASON"
+  fi
+  if [ "$DEV_DEPS_STATE" = "wired" ]; then
+    log "  test deps: wired - $DEV_DEPS_SIGNAL ($DEV_DEPS_HINT)"
+  elif [ "$DEV_DEPS_STATE" = "hint" ]; then
+    log "  test deps: detected by hint - $DEV_DEPS_SIGNAL ($DEV_DEPS_HINT)"
+  else
+    log "  test deps: not wired - $DEV_DEPS_REASON"
+  fi
+  if [ -n "$MYPY_CONFIG" ]; then
+    log "  mypy stage: wired - $MYPY_CONFIG"
+  else
+    log "  mypy stage: not wired - no mypy config (no [tool.mypy], mypy.ini, .mypy.ini or setup.cfg [mypy])"
+  fi
+fi
+log "  node test/typecheck stages are decided per package inside the generated gate (package.json scripts,"
+log "  jest/vitest config with a repo-local runner, node test files, tsconfig); the rules are in bootstrap-tdd-README.md"
+log "  no stage is invented: a missing signal is printed as 'not wired - <reason>' and re-running this"
+log "  tool with --force re-detects it"
+PYTEST_EFFECTIVE="N/A (no Python project detected in this repo)"
+if [ "$HAS_PY" -eq 1 ]; then
+  if [ "$PYTEST_WIRED" = "wired" ]; then
+    PYTEST_EFFECTIVE="uv run pytest -q -x"
+    [ -n "$UV_RUN_FLAGS" ] && PYTEST_EFFECTIVE="uv run $UV_RUN_FLAGS pytest -q -x"
+    [ -n "$PYTEST_TARGET" ] && PYTEST_EFFECTIVE="$PYTEST_EFFECTIVE $PYTEST_TARGET"
+  else
+    PYTEST_EFFECTIVE="not wired - $PYTEST_REASON"
+  fi
+else
+  PYTEST_REASON="no Python project in this repo (python stages are N/A)"
+  DEV_DEPS_REASON="no Python project in this repo (python stages are N/A)"
+fi
+
 # ---- phase 2: target plan --------------------------------------------------------------
 log "phase 2: target plan"
 T_CONST="$REPO/CONSTITUTION.md"
@@ -268,6 +423,16 @@ fill_common() { # $1=file : substitute detection results into the generated temp
     -e "s|@PGTOOL@|$PGTOOL_HINT|g" \
     -e "s|@PGTOOLNOTE@|$PGTOOL_HINT_NOTE|g" \
     -e "s|@REPO@|$REPO|g" \
+    -e "s|@PYTEST_WIRED@|$PYTEST_WIRED|g" \
+    -e "s|@PYTEST_TARGET@|$PYTEST_TARGET|g" \
+    -e "s|@PYTEST_REASON@|$PYTEST_REASON|g" \
+    -e "s|@PYTEST_EFFECTIVE@|$PYTEST_EFFECTIVE|g" \
+    -e "s|@DEV_DEPS_STATE@|$DEV_DEPS_STATE|g" \
+    -e "s|@DEV_DEPS_SIGNAL@|$DEV_DEPS_SIGNAL|g" \
+    -e "s|@DEV_DEPS_REASON@|$DEV_DEPS_REASON|g" \
+    -e "s|@DEV_DEPS_HINT@|$DEV_DEPS_HINT|g" \
+    -e "s|@UV_RUN_FLAGS@|$UV_RUN_FLAGS|g" \
+    -e "s|@MYPY_CONFIG@|$MYPY_CONFIG|g" \
     "$1"
 }
 
@@ -336,6 +501,19 @@ PY_ROOT="@PY_ROOT@"          # repo-relative Python project root (empty: no Pyth
 PY_PKG="@PY_PKG@"            # mypy/typecheck target inside PY_ROOT
 JS_ROOTS="@JS_ROOTS@"        # space-separated repo-relative dirs holding package.json
 TEST_DB_MODE="@TEST_DB_MODE@"  # postgres | none
+# Commands detected from this repo's own layout (phase 1b of bootstrap-tdd.sh). If the repo moves
+# projects around or wires its own runners, edit these values - the stages below read them.
+PYTEST_WIRED="@PYTEST_WIRED@"      # wired | not-wired: a not-wired test stage prints its reason and stays red
+PYTEST_TARGET="@PYTEST_TARGET@"    # test path inside PY_ROOT (empty: bare pytest in the project root)
+PYTEST_REASON="@PYTEST_REASON@"    # the signal that wired the test stage, or why nothing wired it
+DEV_DEPS_STATE="@DEV_DEPS_STATE@"  # wired | hint | not-wired
+DEV_DEPS_SIGNAL="@DEV_DEPS_SIGNAL@"  # detected dev-dependency source, or the reason none was found
+DEV_DEPS_REASON="@DEV_DEPS_REASON@"  # why no dev-dependency source was found (used when state is not-wired)
+UV_RUN_FLAGS="@UV_RUN_FLAGS@"      # flags uv run needs to reach this repo's dev dependencies (empty: none)
+DEV_DEPS_HINT="@DEV_DEPS_HINT@"    # how the gate reaches them (uv flags, or the operator's install step)
+MYPY_CONFIG="@MYPY_CONFIG@"        # config that turns mypy on (empty: no mypy config was found)
+# Detected test command: @PYTEST_EFFECTIVE@ - this is what the pytest stage below runs, or why it
+# prints a named gap instead of a command. An adapter may replace it with the repo's real command.
 
 stage() {  # run exactly one stage, echo its exit code, aggregate failure into status
   local label="$1"; shift
@@ -346,9 +524,15 @@ stage() {  # run exactly one stage, echo its exit code, aggregate failure into s
   if [ "$rc" -ne 0 ]; then status=1; fi
 }
 
-try_uv() {  # prefer an installed binary, else run through the repo's uv environment
+try_uv() {  # prefer an installed binary, else run through the repo's uv environment (with its dev-dep flags)
   local bin="$1"; shift
-  if command -v "$bin" >/dev/null 2>&1; then "$bin" "$@"; else uv run "$bin" "$@"; fi
+  if command -v "$bin" >/dev/null 2>&1; then
+    "$bin" "$@"
+  elif [ -n "${UV_RUN_FLAGS:-}" ]; then
+    uv run $UV_RUN_FLAGS "$bin" "$@"   # flags come from the detected dev-dependency source, never invented
+  else
+    uv run "$bin" "$@"
+  fi
 }
 
 field_status_of() {  # one arg: interpreter output; echoes the status field of its LAST line, empty if there is none
@@ -357,10 +541,21 @@ field_status_of() {  # one arg: interpreter output; echoes the status field of i
   printf '%s' "${status_field:-}"
 }
 
+py_test_stage() {  # run the pytest command detected from this repo's layout, or name the detection gap
+  if [ "${PYTEST_WIRED:-not-wired}" != "wired" ]; then
+    status=1
+    echo "pytest: not wired - $PYTEST_REASON"
+    echo "pytest: add a tests/ directory (or a pytest config) or wire this stage to the repo's real test command,"
+    echo "pytest: then re-run bootstrap-tdd.sh --force to re-detect it. Deleting or emptying this stage is not a fix."
+    return 0
+  fi
+  stage "pytest (${PY_ROOT:-.})" try_uv pytest -q -x ${PYTEST_TARGET}
+}
+
 python_db_stages() {  # name the DB backend the tests actually use, then run pytest
   if [ "${TEST_DB_MODE:-none}" != "postgres" ]; then
     echo "test DB: none (no Postgres dependency detected in this repo's manifests)"
-    stage "pytest (${PY_ROOT:-.})" try_uv pytest -q -x
+    py_test_stage
     return 0
   fi
   if [ ! -f tests/dsn_env.py ]; then
@@ -497,7 +692,7 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
   exists_out="$(psql "${probe_args[@]}" -qAt -c 'select 1' 2>&1)"; exists_rc=$?
   if [ "$exists_rc" -eq 0 ]; then
     echo "test DB: $db EXISTS on $endpoint:${port:-5433} as role $user (psql select 1 -> $exists_out)"
-    stage "pytest (${PY_ROOT:-.})" try_uv pytest -q -x
+    py_test_stage
     return 0
   fi
   status=1
@@ -519,6 +714,14 @@ python_db_stages() {  # name the DB backend the tests actually use, then run pyt
   echo "pytest: SKIPPED (its scratch database $db does not exist; provisioning it is the fix, weakening this stage is not)"
 }
 
+dev_deps_report() {  # name where this repo's gate tools are declared; the gate never installs them itself
+  case "${DEV_DEPS_STATE:-not-wired}" in
+    wired) echo "test deps: $DEV_DEPS_SIGNAL ($DEV_DEPS_HINT)" ;;
+    hint) echo "test deps: $DEV_DEPS_SIGNAL - $DEV_DEPS_HINT; this gate runs what is installed and fetches nothing" ;;
+    *) echo "test deps: not wired - $DEV_DEPS_REASON" ;;
+  esac
+}
+
 python_stages() {  # lint + format-check + typecheck (where configured) + tests
   if [ -z "${PY_ROOT:-}" ]; then
     echo "python stages: N/A (no pyproject.toml / requirements.txt detected)"
@@ -530,12 +733,14 @@ python_stages() {  # lint + format-check + typecheck (where configured) + tests
     echo "python stages: FAILED to enter $PY_ROOT"
     return 0
   fi
+  dev_deps_report
   stage "ruff check ($PY_ROOT)" try_uv ruff check .
   stage "ruff format --check ($PY_ROOT)" try_uv ruff format --check .
-  if grep -qF "[tool.mypy]" pyproject.toml 2>/dev/null || [ -f mypy.ini ]; then
+  if [ -n "${MYPY_CONFIG:-}" ] || [ -f mypy.ini ] || [ -f .mypy.ini ] \
+     || grep -qF "[tool.mypy]" pyproject.toml 2>/dev/null || grep -qE '^\[mypy' setup.cfg 2>/dev/null; then
     stage "mypy ($PY_ROOT/${PY_PKG:-.})" try_uv mypy "${PY_PKG:-.}"
   else
-    echo "mypy: SKIPPED (no [tool.mypy] / mypy.ini in $PY_ROOT; configure it and this stage turns on)"
+    echo "mypy ($PY_ROOT): not wired - no mypy config (no [tool.mypy], mypy.ini, .mypy.ini or setup.cfg [mypy]; configure one and this stage turns on)"
   fi
   python_db_stages
   cd "$prev"
@@ -570,28 +775,56 @@ node_stages() {  # lint + format-check + tsc (gate 15) + node tests, per detecte
     else
       echo "prettier ($root): SKIPPED (no format:check script)"
     fi
-    if grep -q '"typecheck":' package.json; then
-      stage "tsc typecheck ($root; gate 15)" npm run typecheck
+    typecheck_script=""
+    for candidate in typecheck type-check ts-check check:types; do
+      if grep -q "\"$candidate\":" package.json; then typecheck_script="$candidate"; break; fi
+    done
+    if [ -n "$typecheck_script" ]; then
+      stage "tsc typecheck ($root; gate 15; npm run $typecheck_script)" npm run "$typecheck_script"
     elif [ -f tsconfig.json ]; then
       # Gate 15 (compiler) x gate 6 (no network): use the repo-local compiler only.
       # `npx tsc` silently downloads typescript from the registry when it is not installed,
       # which turns a hermetic done-gate into a network-dependent one (CRITIC-BOOTSTRAP-R2).
       if [ -x node_modules/.bin/tsc ]; then
-        stage "tsc --noEmit ($root; gate 15, repo-local compiler)" node_modules/.bin/tsc --project tsconfig.json --noEmit --pretty false
+        if grep -q '"references":' tsconfig.json; then
+          # Gate 15 with project references: every affected project is compiled, not just the root.
+          stage "tsc -b ($root; gate 15, repo-local compiler)" node_modules/.bin/tsc -b --force
+        else
+          stage "tsc --noEmit ($root; gate 15, repo-local compiler)" node_modules/.bin/tsc --project tsconfig.json --noEmit --pretty false
+        fi
       else
         status=1
         echo "tsc ($root): NOT DONE: no repo-local TypeScript compiler (node_modules/.bin/tsc missing) and no typecheck script wired - install typescript in this package; the gate will not fetch a compiler through npx"
       fi
     else
-      echo "tsc ($root): SKIPPED (no typecheck script and no tsconfig.json - repo is not TS)"
+      echo "tsc ($root): not wired - no typecheck script and no tsconfig.json (no typecheck, type-check, ts-check or check:types script; nothing in this package is TypeScript, and the gate will not assume a global tsc)"
     fi
     if grep -q '"test":' package.json; then
       stage "node tests ($root)" npm run test
+    elif [ -f vitest.config.ts ] || [ -f vitest.config.js ] || [ -f vitest.config.mjs ] || [ -f vitest.config.cjs ] || grep -q '"vitest":' package.json; then
+      # A runner config or a declared runner is a test signal: use what the package installed, never a fetched one.
+      if [ -x node_modules/.bin/vitest ]; then
+        stage "vitest run ($root)" node_modules/.bin/vitest run
+      else
+        status=1
+        echo "node tests ($root): NOT DONE: vitest is named by this package (vitest.config.* or a vitest dependency) but no repo-local vitest runner (node_modules/.bin/vitest) is installed - install vitest in this package; the gate will not fetch a runner through npx"
+      fi
+    elif [ -f jest.config.js ] || [ -f jest.config.ts ] || [ -f jest.config.mjs ] || [ -f jest.config.cjs ] || grep -q '"jest":' package.json; then
+      if [ -x node_modules/.bin/jest ]; then
+        stage "jest ($root)" node_modules/.bin/jest --ci
+      else
+        status=1
+        echo "node tests ($root): NOT DONE: jest is named by this package (jest.config.* or a jest dependency) but no repo-local jest runner (node_modules/.bin/jest) is installed - install jest in this package; the gate will not fetch a runner through npx"
+      fi
+    elif [ -n "$(find . -maxdepth 2 -type f \( -name '*.test.js' -o -name '*.test.mjs' -o -name '*.test.ts' -o -name 'test_*.js' \) -print -quit 2>/dev/null)" ]; then
+      # Test files exist but nothing names a runner: node's own test runner needs no install and no network.
+      stage "node --test ($root)" node --test
     else
       # Fail closed, like the python path treats "no tests collected" as red: a detected
       # node/TS package that runs no tests cannot certify itself as done (CRITIC-BOOTSTRAP-R2).
       status=1
-      echo "NOT DONE: no test script wired in $root/package.json - a detected node package must run its own tests (add a test script; the gate will not call an untested package done)"
+      echo "node test ($root): not wired - no test script or jest/vitest config found"
+      echo "NOT DONE: no test script wired in $root/package.json and no test file to run - a detected node package must run its own tests (add a test script; the gate will not call an untested package done)"
     fi
     cd "$prev"
   done

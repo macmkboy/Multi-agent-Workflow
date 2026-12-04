@@ -90,4 +90,67 @@ expect_line "the repo-local compiler received --project" "--project" "$TMP/tsc-a
 expect_line "the repo-local compiler received --noEmit" "--noEmit" "$TMP/tsc-args.txt"
 expect_line "the repo-local compiler received the tsconfig path" "tsconfig.json" "$TMP/tsc-args.txt"
 
+# C - a typecheck script under any of the conventional names is wired by name (gate 15), and the repo
+# own script is what runs; D - with no typecheck script and no tsconfig the stage names the gap and
+# stays a printed gap, not a red one, because nothing in the package is TypeScript.
+make_alias_repo() {  # one arg: repo directory: a JS package whose typecheck lives in a named script
+  mkdir -p "$1/scripts"
+  cat > "$1/package.json" <<'PKG'
+{
+  "name": "ts_alias",
+  "version": "1.0.0",
+  "scripts": { "test": "node --test", "check:types": "node scripts/typecheck_note.js" }
+}
+PKG
+  cat > "$1/scripts/typecheck_note.js" <<'JS'
+// Fixture stand-in for a repo's own typecheck entry point: it prints a marker the gate can show.
+console.log('repo-local typecheck entry point ran');
+JS
+  cat > "$1/wiring.test.js" <<'JS'
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+test('the alias typecheck script runs beside the tests', () => {
+  assert.equal(3 + 3, 6);
+});
+JS
+}
+
+C="$TMP/ts_alias_script"
+make_alias_repo "$C"
+bash "$BOOT" "$C" > "$TMP/c.scaffold" 2>&1; rc=$?
+expect_rc "scaffold of the alias-script package succeeds" 0 "$rc"
+( cd "$C" && bash scripts/check.sh ) > "$TMP/c.out" 2>&1; rc=$?
+expect_rc "a package with a check:types script exits 0" 0 "$rc"
+expect_line "the gate wired the named script" "npm run check:types" "$TMP/c.out"
+expect_line "the repo own entry point actually ran" "repo-local typecheck entry point ran" "$TMP/c.out"
+reject_line "a wired typecheck is never reported as a gap" "not wired - no typecheck script and no tsconfig.json" "$TMP/c.out"
+expect_line "it prints the DONE verdict" "DONE: check.sh exit 0" "$TMP/c.out"
+
+D="$TMP/ts_no_config"
+mkdir -p "$D"
+cat > "$D/package.json" <<'PKG'
+{
+  "name": "ts_no_config",
+  "version": "1.0.0",
+  "scripts": { "test": "node --test" }
+}
+PKG
+cat > "$D/wiring.test.js" <<'JS'
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+test('tests run with no TypeScript config present', () => {
+  assert.equal(4 + 4, 8);
+});
+JS
+bash "$BOOT" "$D" > "$TMP/d.scaffold" 2>&1; rc=$?
+expect_rc "scaffold of the no-tsconfig package succeeds" 0 "$rc"
+( cd "$D" && bash scripts/check.sh ) > "$TMP/d.out" 2>&1; rc=$?
+expect_rc "no tsconfig and no typecheck script exits 0" 0 "$rc"
+expect_line "the gap is named" "not wired - no typecheck script and no tsconfig.json" "$TMP/d.out"
+expect_line "the gap says the gate will not assume a global compiler" "will not assume a global tsc" "$TMP/d.out"
+expect_line "the test stage still ran" "node tests (.): 0" "$TMP/d.out"
+expect_line "it prints the DONE verdict" "DONE: check.sh exit 0" "$TMP/d.out"
+
 fixture_report "ts_local_compiler"

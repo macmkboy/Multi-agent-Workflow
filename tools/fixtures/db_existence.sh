@@ -163,4 +163,21 @@ expect_line "the suite ran" "pytest" "$TMP/run2.out"
 expect_rc "existing database exits 0" 0 "$rc2"
 expect_line "the gate prints the DONE verdict" "DONE: check.sh exit 0" "$TMP/run2.out"
 
+# Named-DB provisioning stays guidance, never an action of the scaffolder or of the generated gate (W2):
+# the gate prints the one provisioning command for the operator, and never runs a cluster-admin tool itself.
+only_executed_pgtool() {  # one arg: generated gate. pg-local.sh lines that would really run it.
+  grep -v '^[[:space:]]*#' "$1" | grep -v '^[[:space:]]*echo' | grep -E 'pg-local\.sh|initdb|createdb'
+}
+
+expect_line "the generated gate prints the named provisioning command for the operator" \
+  'CREATE DATABASE $db OWNER $user' "$REPO/scripts/check.sh"
+pgtool_lines="$(only_executed_pgtool "$REPO/scripts/check.sh")"
+if [ -n "$pgtool_lines" ]; then
+  echo "  FAIL the generated gate runs a cluster-admin tool itself:"
+  printf '%s\n' "$pgtool_lines" | sed 's/^/    /'
+  FAILS=$((FAILS + 1))
+else
+  echo "  ok   the generated gate provisions nothing: pg-local.sh appears only as a printed label"
+fi
+
 fixture_report "db_existence"
